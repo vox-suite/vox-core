@@ -505,6 +505,7 @@ async fn declared_scalar_types_round_trip_through_postgres() {
                 required: true,
                 nullable: false,
                 meaning: None,
+                choices: Vec::new(),
             },
         );
     }
@@ -538,4 +539,254 @@ async fn declared_scalar_types_round_trip_through_postgres() {
         .unwrap()
         .unwrap();
     assert_eq!(saved.data, data);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable Supabase"]
+async fn extended_types_round_trip_and_use_the_declared_postgres_types() {
+    use sea_orm::{DbBackend, Statement};
+    use std::collections::BTreeMap;
+    use vox_connections::{Data, Resource};
+
+    let host = host().await;
+    let examples = [
+        (
+            "reading",
+            "float",
+            "double precision",
+            json!(23.45),
+            json!(23.45),
+        ),
+        (
+            "day",
+            "date",
+            "date",
+            json!("2024-02-29"),
+            json!("2024-02-29"),
+        ),
+        (
+            "clock",
+            "time",
+            "time without time zone",
+            json!("08:30:00.12"),
+            json!("08:30:00.120"),
+        ),
+        (
+            "wall_time",
+            "local_datetime",
+            "timestamp without time zone",
+            json!("2026-11-01T01:30:00.123456"),
+            json!("2026-11-01T01:30:00.123456"),
+        ),
+        (
+            "elapsed",
+            "duration",
+            "bigint",
+            json!("-09223372036854775808"),
+            json!("-9223372036854775808"),
+        ),
+        (
+            "state",
+            "choice",
+            "text",
+            json!("playing"),
+            json!("playing"),
+        ),
+        ("color", "color", "text", json!("#ff8800"), json!("#FF8800")),
+        (
+            "link",
+            "url",
+            "text",
+            json!("HTTPS://EXAMPLE.COM/track"),
+            json!("https://example.com/track"),
+        ),
+        (
+            "email",
+            "email",
+            "text",
+            json!("Listener@example.com"),
+            json!("Listener@example.com"),
+        ),
+        (
+            "phone",
+            "phone",
+            "text",
+            json!("+14155550123"),
+            json!("+14155550123"),
+        ),
+        (
+            "zone",
+            "time_zone",
+            "text",
+            json!("America/New_York"),
+            json!("America/New_York"),
+        ),
+        (
+            "notes",
+            "markdown",
+            "text",
+            json!("## Notes\n**Opening track**"),
+            json!("## Notes\n**Opening track**"),
+        ),
+    ];
+    let mut module = playback_manifest();
+    module.module = "extended_types_fixture".into();
+    let mut fields: BTreeMap<_, _> = examples
+        .iter()
+        .map(|(name, kind, _, _, _)| {
+            (
+                *name,
+                json!({"type": kind, "required": true, "nullable": false}),
+            )
+        })
+        .collect();
+    fields.get_mut("state").unwrap()["choices"] =
+        json!([{"id": "playing", "label": "Now playing"}]);
+    let resource = serde_json::from_value::<Resource>(json!({
+        "name": "plays", "version": 1, "provider_keys": false, "fields": fields
+    }))
+    .unwrap();
+    module.resources = vec![resource];
+
+    let scope = provision(&host, &module, Uuid::new_v4()).await;
+    let data = examples
+        .iter()
+        .map(|(name, _, _, input, _)| ((*name).into(), input.clone()))
+        .collect();
+    let saved = scope
+        .create(
+            "plays",
+            Create {
+                operation_id: Uuid::new_v4(),
+                schema_version: 1,
+                data,
+            },
+        )
+        .await
+        .unwrap();
+    let expected: Data = examples
+        .iter()
+        .map(|(name, _, _, _, expected)| ((*name).into(), expected.clone()))
+        .collect();
+    let read = scope
+        .get("plays", saved.source.record_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.data, expected);
+    assert_eq!(
+        scope.list("plays", None, 10).await.unwrap().records,
+        vec![read]
+    );
+
+    let stable = scope
+        .update(
+            "plays",
+            saved.source.record_id,
+            Update {
+                operation_id: Uuid::new_v4(),
+                schema_version: 1,
+                expected_revision: 1,
+                data: expected.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(stable, saved);
+    let mut invalid = expected;
+    invalid["day"] = json!("2026-02-29");
+    assert!(matches!(
+        scope
+            .update(
+                "plays",
+                saved.source.record_id,
+                Update {
+                    operation_id: Uuid::new_v4(),
+                    schema_version: 1,
+                    expected_revision: 1,
+                    data: invalid
+                }
+            )
+            .await,
+        Err(StorageError::Invalid(_))
+    ));
+    assert_eq!(scope.changes("plays").await.unwrap().len(), 1);
+
+    let db = Database::connect(std::env::var("VOX_STORAGE_ADMIN_URL").unwrap())
+        .await
+        .unwrap();
+    let columns: BTreeMap<String, String> = db
+        .query_all(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT column_name, data_type FROM information_schema.columns
+         WHERE table_schema = 'vox_storage' AND table_name = (
+             SELECT 'r_' || replace(id::text, '-', '') FROM vox_storage.resources
+             WHERE module = $1 AND name = 'plays'
+         )",
+            [module.module.into()],
+        ))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| {
+            (
+                row.try_get("", "column_name").unwrap(),
+                row.try_get("", "data_type").unwrap(),
+            )
+        })
+        .collect();
+    for (name, _, pg_type, _, _) in examples {
+        assert_eq!(columns[&format!("f_{name}")], pg_type, "{name}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable Supabase"]
+async fn newly_added_wall_clock_column_round_trips_after_an_upgrade() {
+    use vox_connections::Field;
+
+    let host = host().await;
+    let mut manifest = playback_manifest();
+    manifest.module = format!("time_upgrade_{}", Uuid::new_v4().simple());
+    let scope = provision(&host, &manifest, Uuid::new_v4()).await;
+    let saved = create_playback(&scope, Uuid::new_v4(), "Track")
+        .await
+        .unwrap();
+
+    let resource = &mut manifest.resources[0];
+    resource.version = 2;
+    resource.fields.insert(
+        "clock".into(),
+        serde_json::from_value::<Field>(json!({
+            "type": "time", "required": false, "nullable": true
+        }))
+        .unwrap(),
+    );
+    host.provision(&manifest).await.unwrap();
+
+    let id = saved.source.record_id;
+    assert_eq!(
+        scope.get("plays", id).await.unwrap().unwrap().data["clock"],
+        serde_json::Value::Null
+    );
+    let mut data = playback_data("Track");
+    data.insert("clock".into(), json!("23:59:59.999999"));
+    let result = scope
+        .update(
+            "plays",
+            id,
+            Update {
+                operation_id: Uuid::new_v4(),
+                schema_version: 2,
+                expected_revision: 1,
+                data,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.revision, 2);
+    assert_eq!(
+        scope.get("plays", id).await.unwrap().unwrap().data["clock"],
+        "23:59:59.999999"
+    );
 }

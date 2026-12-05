@@ -58,12 +58,23 @@ pub(crate) async fn registered<C: ConnectionTrait>(
 
 fn field_sql(name: &str, field: &Field) -> String {
     let sql_type = match field.kind {
-        FieldType::Text => "text",
+        FieldType::Text
+        | FieldType::Choice
+        | FieldType::Color
+        | FieldType::Url
+        | FieldType::Email
+        | FieldType::Phone
+        | FieldType::TimeZone
+        | FieldType::Markdown => "text",
         FieldType::Boolean => "boolean",
-        FieldType::Integer => "bigint",
+        FieldType::Integer | FieldType::Duration => "bigint",
         FieldType::Decimal => "numeric",
         FieldType::Id => "uuid",
         FieldType::Instant => "timestamptz",
+        FieldType::Float => "double precision",
+        FieldType::Date => "date",
+        FieldType::Time => "time without time zone",
+        FieldType::LocalDatetime => "timestamp without time zone",
     };
     let constraint = if field.required && !field.nullable {
         " NOT NULL"

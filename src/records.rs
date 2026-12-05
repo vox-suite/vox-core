@@ -1,4 +1,4 @@
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, SecondsFormat, Utc};
 use rust_decimal::Decimal;
 use sea_orm::sea_query::{Alias, Expr, Order, Query, SelectStatement};
 use sea_orm::{ConnectionTrait, DatabaseTransaction, DbBackend, QueryResult, Value};
@@ -72,13 +72,20 @@ impl ResourceTransaction<'_> {
         for (name, field) in &self.resource.resource.fields {
             let col = format!("f_{name}");
             let value = match field.kind {
-                FieldType::Text => {
+                FieldType::Text
+                | FieldType::Choice
+                | FieldType::Color
+                | FieldType::Url
+                | FieldType::Email
+                | FieldType::Phone
+                | FieldType::TimeZone
+                | FieldType::Markdown => {
                     column::<Option<String>>(&row, &col)?.map(serde_json::Value::from)
                 }
                 FieldType::Boolean => {
                     column::<Option<bool>>(&row, &col)?.map(serde_json::Value::from)
                 }
-                FieldType::Integer => {
+                FieldType::Integer | FieldType::Duration => {
                     column::<Option<i64>>(&row, &col)?.map(|n| n.to_string().into())
                 }
                 FieldType::Decimal => {
@@ -89,6 +96,21 @@ impl ResourceTransaction<'_> {
                 }
                 FieldType::Instant => column::<Option<DateTime<Utc>>>(&row, &col)?
                     .map(|time| time.to_rfc3339_opts(SecondsFormat::AutoSi, true).into()),
+                FieldType::Float => column::<Option<f64>>(&row, &col)?
+                    .map(|value| {
+                        serde_json::Number::from_f64(value)
+                            .map(serde_json::Value::Number)
+                            .ok_or(StorageError::Backend)
+                    })
+                    .transpose()?,
+                FieldType::Date => {
+                    column::<Option<NaiveDate>>(&row, &col)?.map(|date| date.to_string().into())
+                }
+                FieldType::Time => {
+                    column::<Option<NaiveTime>>(&row, &col)?.map(|time| time.to_string().into())
+                }
+                FieldType::LocalDatetime => column::<Option<NaiveDateTime>>(&row, &col)?
+                    .map(|time| format!("{}T{}", time.date(), time.time()).into()),
             };
             if let Some(value) = value.or_else(|| field.nullable.then_some(serde_json::Value::Null))
             {
@@ -133,11 +155,18 @@ impl ResourceTransaction<'_> {
             .map(|(name, field)| {
                 let text = data.get(name).and_then(serde_json::Value::as_str);
                 let value = match field.kind {
-                    FieldType::Text => text.map(str::to_owned).into(),
+                    FieldType::Text
+                    | FieldType::Choice
+                    | FieldType::Color
+                    | FieldType::Url
+                    | FieldType::Email
+                    | FieldType::Phone
+                    | FieldType::TimeZone
+                    | FieldType::Markdown => text.map(str::to_owned).into(),
                     FieldType::Boolean => {
                         data.get(name).and_then(serde_json::Value::as_bool).into()
                     }
-                    FieldType::Integer => text
+                    FieldType::Integer | FieldType::Duration => text
                         .map(str::parse::<i64>)
                         .transpose()
                         .map_err(|_| StorageError::Backend)?
@@ -157,6 +186,22 @@ impl ResourceTransaction<'_> {
                         .transpose()
                         .map_err(|_| StorageError::Backend)?
                         .map(|date| date.with_timezone(&Utc))
+                        .into(),
+                    FieldType::Float => data.get(name).and_then(serde_json::Value::as_f64).into(),
+                    FieldType::Date => text
+                        .map(str::parse::<NaiveDate>)
+                        .transpose()
+                        .map_err(|_| StorageError::Backend)?
+                        .into(),
+                    FieldType::Time => text
+                        .map(str::parse::<NaiveTime>)
+                        .transpose()
+                        .map_err(|_| StorageError::Backend)?
+                        .into(),
+                    FieldType::LocalDatetime => text
+                        .map(str::parse::<NaiveDateTime>)
+                        .transpose()
+                        .map_err(|_| StorageError::Backend)?
                         .into(),
                 };
                 Ok((Alias::new(format!("f_{name}")), value))
