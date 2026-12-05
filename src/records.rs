@@ -111,6 +111,11 @@ impl ResourceTransaction<'_> {
                 }
                 FieldType::LocalDatetime => column::<Option<NaiveDateTime>>(&row, &col)?
                     .map(|time| format!("{}T{}", time.date(), time.time()).into()),
+                FieldType::Object | FieldType::List | FieldType::RecordRef => {
+                    column::<Option<serde_json::Value>>(&row, &col)?
+                        .map(|value| field.normalize(value).map_err(|_| StorageError::Backend))
+                        .transpose()?
+                }
             };
             if let Some(value) = value.or_else(|| field.nullable.then_some(serde_json::Value::Null))
             {
@@ -202,6 +207,11 @@ impl ResourceTransaction<'_> {
                         .map(str::parse::<NaiveDateTime>)
                         .transpose()
                         .map_err(|_| StorageError::Backend)?
+                        .into(),
+                    FieldType::Object | FieldType::List | FieldType::RecordRef => data
+                        .get(name)
+                        .filter(|value| !value.is_null())
+                        .cloned()
                         .into(),
                 };
                 Ok((Alias::new(format!("f_{name}")), value))

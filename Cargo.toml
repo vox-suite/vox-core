@@ -13,8 +13,4 @@ serde_json = "1"
 sha2 = "0.10"
 tracing = "0.1"
 uuid = { version = "1", features = ["v4"] }
-vox-connections = { path = "../vox-connections" }
-
-[dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
-vox-connections = { path = "../vox-connections", features = ["test-support"] }
+vox-connections = { git = "https://github.com/vox-suite/vox-connections.git", rev = "a57c7f1e7831b9a0b0e0cad3298efab1506beb86" }

@@ -75,6 +75,7 @@ fn field_sql(name: &str, field: &Field) -> String {
         FieldType::Date => "date",
         FieldType::Time => "time without time zone",
         FieldType::LocalDatetime => "timestamp without time zone",
+        FieldType::Object | FieldType::List | FieldType::RecordRef => "jsonb",
     };
     let constraint = if field.required && !field.nullable {
         " NOT NULL"

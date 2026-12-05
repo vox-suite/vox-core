@@ -1,10 +1,10 @@
 # Vox Core storage
 
-Vox Core provisions typed resource tables in Supabase Postgres. Modules use the storage contract in the adjacent `vox-connections` checkout. Core uses SeaORM for transactions and change records and SeaQuery for queries over connector-defined tables.
+Vox Core provisions typed resource tables in Supabase Postgres. Modules use the storage contract from a pinned Vox Connections commit. Core uses SeaORM for transactions and change records and SeaQuery for queries over connector-defined tables.
 
-## Run the storage tests
+## Build
 
-Keep the replacement `vox-core` and `vox-connections` checkouts as siblings. With Rust, Docker, and the Supabase CLI installed, run `cargo test --locked` in Vox Connections and `./scripts/test-postgres.sh` in Vox Core. The latter starts the separate local `vox-storage-rewrite` database on port 55442, applies migrations, and tests with a restricted Postgres login.
+Run `cargo check --locked`. Cargo fetches Vox Connections from GitHub. See the [rewrite inventory](docs/storage-rewrite-status.md) for the current scope across Core, Connections, and Bridge.
 
 ## Storage boundary
 
