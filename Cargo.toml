@@ -4,67 +4,17 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-yaml_serde = "0.10.7"
-vox-connections = { git = "https://github.com/vox-suite/vox-connections.git", rev = "3d6f102888b249ff3a7c4a6c3ac07262eb439c6b" }
-vox-shared = { git = "https://github.com/vox-suite/vox-shared.git", branch = "main", features = ["schema"] }
-axum = { version = "0.8.9", features = ["ws"] }
 async-trait = "0.1"
-chrono = { version = "0.4", features = ["serde"] }
-chrono-tz = "0.10"
-cron = "0.15"
-ed25519-dalek = "2"
-futures-util = "0.3"
-hex = "0.4"
-hmac = "0.12"
-rsa = { version = "0.9.10", features = ["sha2"] }
-jsonschema = "0.57"
-reqwest = { version = "0.13.4", default-features = false, features = ["json", "native-tls", "http2", "charset", "query", "stream"] }
-redis = { version = "0.32", features = ["tokio-comp", "connection-manager"] }
-ring = "0.17.14"
-rig = { version = "0.42.0", default-features = false, features = ["agent", "derive", "reqwest", "native-tls"] }
+chrono = "0.4"
+rust_decimal = { version = "1", default-features = false, features = ["std"] }
+sea-orm = { version = "1.1", default-features = false, features = ["macros", "sqlx-postgres", "runtime-tokio-rustls", "with-chrono", "with-json", "with-rust_decimal", "with-uuid"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-md-5 = "0.10.6"
-miniz_oxide = "0.8.9"
-flate2 = "1.1.10"
-sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio-rustls", "postgres", "chrono", "uuid", "macros", "migrate"] }
-subtle = "2"
-thiserror = "2"
-tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "signal", "net"] }
-tokio-util = "0.7"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["json"] }
-tracing-opentelemetry = "0.34"
-opentelemetry = "0.33"
-opentelemetry_sdk = "0.33"
-opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client"] }
-uuid = { version = "1", features = ["serde", "v4"] }
-tower-http = { version = "0.6", features = ["cors"] }
-utoipa = { version = "5", features = ["chrono", "uuid"] }
-url = "2"
-jsonwebtoken = { version = "11.1.0", features = ["rust_crypto"] }
-base64 = "0.23.1"
-bytes = "1"
-unicode-segmentation = "1.12"
-lettre = { version = "0.11.23", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-native-tls", "pool"] }
-regex = "1.13.1"
-lopdf = "0.45.0"
-zip = { version = "4.6.1", default-features = false, features = ["deflate"] }
-earshot = "=1.2.2"
+uuid = { version = "1", features = ["v4"] }
+vox-connections = { path = "../vox-connections" }
 
-[[bin]]
-name = "vox-core-api"
-path = "services/api/main.rs"
-
-[[bin]]
-name = "vox-core-worker"
-path = "services/worker/main.rs"
-
-[[bin]]
-name = "vox-core-defaults"
-path = "services/defaults/main.rs"
-
-[[bin]]
-name = "vox-core-check-database"
-path = "services/database-check/main.rs"
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
+vox-connections = { path = "../vox-connections", features = ["test-support"] }

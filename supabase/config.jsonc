@@ -1,0 +1,11 @@
+{
+  "$schema": "https://supabase.com/schemas/config/v1.json",
+  "project_id": "vox-storage-rewrite",
+  "api": { "enabled": false },
+  "db": {
+    "port": 55442,
+    "shadow_port": 55440,
+    "major_version": 17,
+    "seed": { "enabled": false }
+  }
+}

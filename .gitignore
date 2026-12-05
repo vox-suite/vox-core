@@ -1,4 +1,4 @@
-/target
+/target/
 .env
-
-/supabase/.temp/
+supabase/.branches/
+supabase/.temp/

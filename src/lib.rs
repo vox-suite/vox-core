@@ -1,72 +1,200 @@
-/*!
-* Core library module root exporting domains, services, and shared utilities.
-*/
-// Moved to the vox-connections crate (shared with vox-bridge and reusable
-// elsewhere); re-exported here so existing `crate::connections::X` etc.
-// call sites throughout vox-core don't need to change.
-pub mod capability_grants;
-pub mod defaults;
-pub mod identity_contract;
-pub mod skill_format;
+mod changes;
+mod provisioning;
+mod records;
 
-pub mod agent_registry;
-pub mod agents;
-pub mod application;
-pub mod approvals;
-pub mod audit;
-pub mod bridge_client;
-pub mod config;
+use sea_orm::{
+    ConnectionTrait, Database, DatabaseConnection, DatabaseTransaction, DbBackend, DbErr,
+    QueryResult, Statement, TransactionTrait, Value,
+};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+use vox_connections::{Manifest, Result, StorageError};
 
-pub mod consent;
-pub mod conversations;
-pub mod core_api_client;
-pub mod db;
-pub mod delegation;
-pub mod devices;
-pub mod domain;
-pub mod durable_tasks;
-pub mod events;
-pub mod execution;
-pub mod execution_policy;
-pub mod fresh_connections;
-pub mod host_trust;
-pub mod http;
-pub mod identity;
-pub mod identity_adapters;
-pub mod ingestion;
-pub mod jev;
-pub mod jobs;
-pub mod map_scene;
-pub mod memory;
-pub mod outbound;
-pub mod phone;
-pub mod phone_verification;
-pub mod preferences;
-pub mod privacy;
+pub use changes::{Change, ChangeKind};
 
-pub mod approval_contract;
-pub mod realtime;
-pub mod redis_keys;
-pub mod reminders;
-pub mod schedules;
-pub mod skills;
-pub mod sms_ingestion;
-pub mod status;
-pub mod storage;
-pub mod stt;
-pub mod summaries;
-pub mod telemetry;
-pub mod tts;
-pub mod usage;
-pub mod user_notifications;
-pub mod workers;
+pub struct StorageHost {
+    pub(crate) admin: DatabaseConnection,
+    runtime: DatabaseConnection,
+}
 
-pub mod attachments;
-pub mod document_extraction;
-pub mod finance_normalization;
-pub mod gmail_sync;
-pub mod integrations;
+#[derive(Clone)]
+pub struct ScopedStorage {
+    db: DatabaseConnection,
+    tenant: Uuid,
+    instance: Uuid,
+    module: String,
+    generation: i64,
+}
 
-pub mod desktop_voice;
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Grant {
+    pub resource: String,
+    pub read: bool,
+    pub write: bool,
+}
 
-pub mod desktop;
+impl Grant {
+    pub fn read_write(resource: &str) -> Self {
+        Self {
+            resource: resource.to_owned(),
+            read: true,
+            write: true,
+        }
+    }
+}
+
+pub(crate) fn stmt(sql: impl Into<String>, values: impl IntoIterator<Item = Value>) -> Statement {
+    Statement::from_sql_and_values(DbBackend::Postgres, sql, values)
+}
+
+pub(crate) fn backend(error: DbErr) -> StorageError {
+    tracing::debug!(database_error = ?error.sql_err().map(|error| std::mem::discriminant(&error)), "storage database operation failed");
+    StorageError::Backend
+}
+
+pub(crate) fn column<T: sea_orm::TryGetable>(row: &QueryResult, name: &str) -> Result<T> {
+    row.try_get("", name).map_err(backend)
+}
+
+impl StorageHost {
+    pub async fn connect(admin_url: &str, runtime_url: &str) -> Result<Self> {
+        let admin = Database::connect(admin_url).await.map_err(backend)?;
+        let runtime = Database::connect(runtime_url).await.map_err(backend)?;
+        let allowed = runtime
+            .query_one(stmt(
+                "SELECT pg_has_role(current_user, 'vox_storage_runtime', 'USAGE')
+                    AND NOT (rolsuper OR rolbypassrls)
+                    AND NOT EXISTS (
+                        SELECT FROM pg_namespace WHERE nspname = 'vox_storage'
+                        AND pg_has_role(nspowner, 'USAGE')
+                    ) AS allowed
+             FROM pg_roles WHERE rolname = current_user",
+                [],
+            ))
+            .await
+            .map_err(backend)?
+            .ok_or(StorageError::Denied)?;
+        if !column::<bool>(&allowed, "allowed")? {
+            return Err(StorageError::Denied);
+        }
+        Ok(Self { admin, runtime })
+    }
+
+    /// Called by trusted host code after resolving the user and module.
+    pub async fn grant(
+        &self,
+        tenant: Uuid,
+        module: &str,
+        grants: &[Grant],
+    ) -> Result<ScopedStorage> {
+        Manifest {
+            module: module.to_owned(),
+            resources: Vec::new(),
+        }
+        .validate()?;
+        let mut resources = std::collections::BTreeSet::new();
+        let tx = self.admin.begin().await.map_err(backend)?;
+        for grant in grants {
+            if (!grant.read && !grant.write) || !resources.insert(&grant.resource) {
+                return Err(StorageError::Invalid("invalid resource grants".into()));
+            }
+            if provisioning::registered(&tx, module, &grant.resource)
+                .await?
+                .is_none()
+            {
+                return Err(StorageError::NotFound);
+            }
+        }
+        let instance = Uuid::new_v4();
+        let grants = serde_json::to_value(grants).map_err(|_| StorageError::Backend)?;
+        let binding = tx
+            .query_one(stmt(
+                "INSERT INTO vox_storage.bindings (instance_id, tenant_id, module, grants)
+             VALUES ($1, $2, $3, $4) RETURNING generation",
+                [instance.into(), tenant.into(), module.into(), grants.into()],
+            ))
+            .await
+            .map_err(backend)?
+            .ok_or(StorageError::Backend)?;
+        tx.commit().await.map_err(backend)?;
+        Ok(ScopedStorage {
+            db: self.runtime.clone(),
+            tenant,
+            instance,
+            module: module.to_owned(),
+            generation: column(&binding, "generation")?,
+        })
+    }
+
+    /// Reopen a persisted binding using the tenant resolved by the host.
+    pub async fn open(&self, tenant: Uuid, instance: Uuid) -> Result<ScopedStorage> {
+        let row = self
+            .admin
+            .query_one(stmt(
+                "SELECT module, generation FROM vox_storage.bindings
+             WHERE tenant_id = $1 AND instance_id = $2 AND active",
+                [tenant.into(), instance.into()],
+            ))
+            .await
+            .map_err(backend)?
+            .ok_or(StorageError::Denied)?;
+        Ok(ScopedStorage {
+            db: self.runtime.clone(),
+            tenant,
+            instance,
+            module: column(&row, "module")?,
+            generation: column(&row, "generation")?,
+        })
+    }
+
+    /// Revocation serializes with the binding lock held by in-flight operations.
+    pub async fn revoke(&self, tenant: Uuid, instance: Uuid) -> Result<()> {
+        self.admin
+            .execute(stmt(
+                "UPDATE vox_storage.bindings SET active = false, generation = generation + 1
+             WHERE tenant_id = $1 AND instance_id = $2 AND active",
+                [tenant.into(), instance.into()],
+            ))
+            .await
+            .map_err(backend)?;
+        Ok(())
+    }
+}
+
+impl ScopedStorage {
+    pub fn instance_id(&self) -> Uuid {
+        self.instance
+    }
+
+    pub(crate) async fn transaction(
+        &self,
+        resource: Option<&str>,
+        write: bool,
+    ) -> Result<(DatabaseTransaction, i64)> {
+        let tx = self.db.begin().await.map_err(backend)?;
+        tx.query_one(stmt(
+            "SELECT set_config('vox.tenant_id', $1, true), set_config('vox.instance_id', $2, true)",
+            [
+                self.tenant.to_string().into(),
+                self.instance.to_string().into(),
+            ],
+        ))
+        .await
+        .map_err(backend)?;
+        let lock = if write { "FOR UPDATE" } else { "FOR SHARE" };
+        let binding = tx.query_one(stmt(
+            format!("SELECT grants, sync_fence FROM vox_storage.bindings
+                     WHERE tenant_id = $1 AND instance_id = $2 AND module = $3 AND active AND generation = $4 {lock}"),
+            [self.tenant.into(), self.instance.into(), self.module.clone().into(), self.generation.into()],
+        )).await.map_err(backend)?.ok_or(StorageError::Denied)?;
+        let grants: Vec<Grant> = serde_json::from_value(column(&binding, "grants")?)
+            .map_err(|_| StorageError::Backend)?;
+        if !grants.iter().any(|grant| {
+            resource.is_none_or(|name| name == grant.resource)
+                && if write { grant.write } else { grant.read }
+        }) {
+            return Err(StorageError::Denied);
+        }
+        Ok((tx, column(&binding, "sync_fence")?))
+    }
+}
