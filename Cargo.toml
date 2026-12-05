@@ -6,11 +6,13 @@ edition = "2024"
 [dependencies]
 async-trait = "0.1"
 chrono = "0.4"
+ring = "0.17.14"
 rust_decimal = { version = "1", default-features = false, features = ["std"] }
 sea-orm = { version = "1.1", default-features = false, features = ["macros", "sqlx-postgres", "runtime-tokio-rustls", "with-chrono", "with-json", "with-rust_decimal", "with-uuid"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tracing = "0.1"
+thiserror = "2"
 uuid = { version = "1", features = ["v4"] }
-vox-connections = { git = "https://github.com/vox-suite/vox-connections.git", rev = "a57c7f1e7831b9a0b0e0cad3298efab1506beb86" }
+vox-connections = { git = "https://github.com/vox-suite/vox-connections.git", rev = "4951ec8efd4d93307ad56a174434113de71c2e22" }

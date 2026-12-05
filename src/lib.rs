@@ -1,4 +1,5 @@
 mod changes;
+pub mod connections;
 mod provisioning;
 mod records;
 
@@ -87,18 +88,30 @@ impl StorageHost {
         module: &str,
         grants: &[Grant],
     ) -> Result<ScopedStorage> {
+        let tx = self.admin.begin().await.map_err(backend)?;
+        let storage = self.grant_in(&tx, tenant, module, grants).await?;
+        tx.commit().await.map_err(backend)?;
+        Ok(storage)
+    }
+
+    async fn grant_in(
+        &self,
+        tx: &DatabaseTransaction,
+        tenant: Uuid,
+        module: &str,
+        grants: &[Grant],
+    ) -> Result<ScopedStorage> {
         Manifest {
             module: module.to_owned(),
             resources: Vec::new(),
         }
         .validate()?;
         let mut resources = std::collections::BTreeSet::new();
-        let tx = self.admin.begin().await.map_err(backend)?;
         for grant in grants {
             if (!grant.read && !grant.write) || !resources.insert(&grant.resource) {
                 return Err(StorageError::Invalid("invalid resource grants".into()));
             }
-            if provisioning::registered(&tx, module, &grant.resource)
+            if provisioning::registered(tx, module, &grant.resource)
                 .await?
                 .is_none()
             {
@@ -116,7 +129,6 @@ impl StorageHost {
             .await
             .map_err(backend)?
             .ok_or(StorageError::Backend)?;
-        tx.commit().await.map_err(backend)?;
         Ok(ScopedStorage {
             db: self.runtime.clone(),
             tenant,
