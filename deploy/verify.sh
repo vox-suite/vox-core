@@ -14,6 +14,8 @@ GOOGLE_CLIENT_ID=google-fixture.apps.googleusercontent.com
 GOOGLE_CLIENT_SECRET=google-fixture
 VOX_GMAIL_ENABLED=true
 VOX_DEVREV_ENABLED=true
+STEAM_CONNECTOR_REDIRECT_URI=https://api.example.test/v1/connectors/steam/callback
+STEAM_WEB_API_KEY=steam-fixture
 CONFIG
 cat > "$fixture/stack.env" <<'CONFIG'
 VOX_DB_PASSWORD=local-admin

@@ -42,7 +42,14 @@ def verify(core, bridge, test_fixtures):
         user = {"Authorization": "Bearer fixture-user"}
         other_user = {"Authorization": "Bearer other-fixture-user"}
         accounts = json.loads(request(accounts_api, headers=user))
-        assert accounts == {"accounts": [], "providers": {"spotify": True, "playstation": False, "google_calendar": True, "gmail": True, "devrev": True}}
+        assert accounts == {
+            "accounts": [],
+            "providers": {
+                "spotify": True, "playstation": False, "google_calendar": True,
+                "gmail": True, "devrev": True, "github": True, "steam": True,
+                "youtube": True, "strava": True,
+            },
+        }
         setup = json.loads(request(f"{accounts_api}/spotify/start", headers=user, method="POST"))
         authorize = urlparse(setup["url"])
         assert authorize.netloc == "accounts.spotify.com"
@@ -75,6 +82,22 @@ def verify(core, bridge, test_fixtures):
             request(f"{core}/v1/connectors/google/callback?{urlencode({'state': params['state'][0]})}", 400)
             assert json.loads(request(status_url, headers=user))["status"] == "failed"
 
+        setup = json.loads(request(f"{accounts_api}/steam/start", headers=user, method="POST"))
+        authorize = urlparse(setup["url"])
+        params = parse_qs(authorize.query)
+        assert (authorize.netloc, authorize.path) == ("steamcommunity.com", "/openid/login")
+        assert params["openid.mode"] == ["checkid_setup"]
+        callback = urlparse(params["openid.return_to"][0])
+        assert callback.path == "/v1/connectors/steam/callback"
+        steam_status = f"{accounts_api}/steam/setup/{uuid.UUID(setup['id'])}"
+        request(steam_status, 404, headers=other_user)
+        assert json.loads(request(steam_status, headers=user))["status"] == "pending"
+        failure = request(f"{core}{callback.path}?{callback.query}&openid.mode=cancel", 400)
+        assert b"Steam setup could not be completed" in failure
+        assert json.loads(request(steam_status, headers=user))["status"] == "failed"
+
+        request(f"{accounts_api}/github/link", 401, headers={"Content-Type": "application/json"},
+                data=b'{"pat":"fixture"}', method="POST")
         request(f"{accounts_api}/devrev/link", 401, headers={"Content-Type": "application/json"},
                 data=b'{"pat":"fixture"}', method="POST")
         request(f"{accounts_api}/{uuid.uuid4()}/sync", 404, headers=user, method="POST")
