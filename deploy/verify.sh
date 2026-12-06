@@ -45,7 +45,33 @@ compose() {
     --env-file "$bundle/images.env" -f "$bundle/compose.yaml" -f "$fixture/compose.yaml" "$@"
 }
 trap 'compose down -v >/dev/null' EXIT
-if ! compose up -d --wait --wait-timeout 150; then
+
+pull_test_image() {
+  local image=$1 delay
+  local postgres_mirror=docker.io/supabase/postgres@sha256:1fe65f6411963e7aee04b9bbf4dbec784879cf179e447ca54b040454bb01e6a7
+  if docker image inspect "$image" >/dev/null 2>&1; then
+    return
+  fi
+  for delay in 0 15 30 60; do
+    sleep "$delay"
+    if docker pull "$image"; then
+      return
+    fi
+    # Supabase publishes the same image digest to both registries.
+    if [[ "$image" == public.ecr.aws/supabase/postgres:17.12.0.006 ]] &&
+       docker pull "$postgres_mirror" && docker tag "$postgres_mirror" "$image"; then
+      return
+    fi
+  done
+  return 1
+}
+
+# Pull the shared Postgres image once before Compose starts both services.
+images=$(compose config --images)
+while IFS= read -r image; do
+  pull_test_image "$image"
+done < <(printf '%s\n' "$images" | sort -u)
+if ! compose up -d --pull never --wait --wait-timeout 150; then
   compose logs --tail=35
   exit 1
 fi
