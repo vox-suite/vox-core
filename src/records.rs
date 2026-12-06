@@ -11,13 +11,14 @@ use vox_connections::{
 };
 
 use crate::provisioning::{Registered, registered, resource_lock};
-use crate::{ChangeKind, ScopedStorage, backend, column, stmt};
+use crate::{ChangeKind, ScopedStorage, activity::Activity, backend, column, stmt};
 
 struct ResourceTransaction<'a> {
     scope: &'a ScopedStorage,
     tx: DatabaseTransaction,
     resource: Registered,
     fence: i64,
+    changed: bool,
 }
 
 struct Stored {
@@ -38,6 +39,7 @@ impl ScopedStorage {
             tx,
             resource,
             fence,
+            changed: false,
         })
     }
 }
@@ -220,7 +222,7 @@ impl ResourceTransaction<'_> {
     }
 
     async fn insert(
-        &self,
+        &mut self,
         data: &Data,
         provider_key: Option<String>,
         provider_revision: Option<i64>,
@@ -251,7 +253,7 @@ impl ResourceTransaction<'_> {
     }
 
     async fn mutate(
-        &self,
+        &mut self,
         stored: &Stored,
         data: Option<&Data>,
         provider_revision: Option<i64>,
@@ -314,10 +316,29 @@ impl ResourceTransaction<'_> {
         Ok(receipt)
     }
 
-    async fn change(&self, receipt: &Receipt, kind: ChangeKind) -> Result<()> {
+    async fn change(&mut self, receipt: &Receipt, kind: ChangeKind) -> Result<()> {
         self.scope
             .record_change(&self.tx, &self.resource, receipt, kind)
-            .await
+            .await?;
+        self.changed = true;
+        Ok(())
+    }
+
+    async fn commit_write(self) -> Result<()> {
+        self.tx.commit().await.map_err(backend)?;
+        if self.changed {
+            self.scope.activity.publish(
+                self.scope.tenant,
+                Activity::CanvasActivity {
+                    id: Uuid::new_v4(),
+                    from: self.scope.module.clone(),
+                    to: "database",
+                    operation: "storage.write",
+                    count: 1,
+                },
+            );
+        }
+        Ok(())
     }
 
     async fn previous(&self, operation: Uuid, fingerprint: &[u8]) -> Result<Option<Receipt>> {
@@ -356,7 +377,7 @@ impl ResourceTransaction<'_> {
             [self.scope.tenant.into(), self.scope.instance.into(), self.resource.id.into(), operation.into(),
              fingerprint.into(), receipt.source.record_id.into(), receipt.revision.into()],
         )).await.map_err(backend)?;
-        self.tx.commit().await.map_err(backend)?;
+        self.commit_write().await?;
         Ok(receipt)
     }
 
@@ -381,7 +402,7 @@ fn fingerprint(action: &str, id: Option<Uuid>, input: &impl Serialize) -> Result
 #[async_trait::async_trait]
 impl Storage for ScopedStorage {
     async fn create(&self, resource: &str, input: Create) -> Result<Receipt> {
-        let store = self.resource(resource, true).await?;
+        let mut store = self.resource(resource, true).await?;
         let fingerprint = fingerprint("create", None, &input)?;
         if let Some(receipt) = store.previous(input.operation_id, &fingerprint).await? {
             return Ok(receipt);
@@ -443,7 +464,7 @@ impl Storage for ScopedStorage {
     }
 
     async fn update(&self, resource: &str, id: Uuid, input: Update) -> Result<Receipt> {
-        let store = self.resource(resource, true).await?;
+        let mut store = self.resource(resource, true).await?;
         let fingerprint = fingerprint("update", Some(id), &input)?;
         if let Some(receipt) = store.previous(input.operation_id, &fingerprint).await? {
             return Ok(receipt);
@@ -457,7 +478,7 @@ impl Storage for ScopedStorage {
     }
 
     async fn delete(&self, resource: &str, id: Uuid, input: Delete) -> Result<Receipt> {
-        let store = self.resource(resource, true).await?;
+        let mut store = self.resource(resource, true).await?;
         let fingerprint = fingerprint("delete", Some(id), &input)?;
         if let Some(receipt) = store.previous(input.operation_id, &fingerprint).await? {
             return Ok(receipt);
@@ -486,7 +507,7 @@ impl Storage for ScopedStorage {
     }
 
     async fn upsert(&self, resource: &str, input: Upsert) -> Result<Upserted> {
-        let store = self.resource(resource, true).await?;
+        let mut store = self.resource(resource, true).await?;
         if !store.resource.resource.provider_keys
             || input.provider_key.trim().is_empty()
             || input.provider_key.len() > 512
@@ -527,7 +548,7 @@ impl Storage for ScopedStorage {
                 changed: true,
             }
         };
-        store.tx.commit().await.map_err(backend)?;
+        store.commit_write().await?;
         Ok(result)
     }
 }

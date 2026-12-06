@@ -1,3 +1,4 @@
+pub mod activity;
 mod changes;
 pub mod connections;
 mod provisioning;
@@ -16,6 +17,7 @@ pub use changes::{Change, ChangeKind};
 pub struct StorageHost {
     pub(crate) admin: DatabaseConnection,
     runtime: DatabaseConnection,
+    pub(crate) activity: activity::ActivityBus,
 }
 
 #[derive(Clone)]
@@ -25,6 +27,7 @@ pub struct ScopedStorage {
     instance: Uuid,
     module: String,
     generation: i64,
+    activity: activity::ActivityBus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,7 +81,11 @@ impl StorageHost {
         if !column::<bool>(&allowed, "allowed")? {
             return Err(StorageError::Denied);
         }
-        Ok(Self { admin, runtime })
+        Ok(Self {
+            admin,
+            runtime,
+            activity: activity::ActivityBus::default(),
+        })
     }
 
     /// Called by trusted host code after resolving the user and module.
@@ -135,6 +142,7 @@ impl StorageHost {
             instance,
             module: module.to_owned(),
             generation: column(&binding, "generation")?,
+            activity: self.activity.clone(),
         })
     }
 
@@ -156,6 +164,7 @@ impl StorageHost {
             instance,
             module: column(&row, "module")?,
             generation: column(&row, "generation")?,
+            activity: self.activity.clone(),
         })
     }
 

@@ -17,6 +17,12 @@ use vox_core::{
     connections::{ConnectionError, ConnectionService},
 };
 
+#[path = "connector-api/activity_socket.rs"]
+mod activity_socket;
+#[cfg(test)]
+#[path = "connector-api/activity_test.rs"]
+mod activity_test;
+
 const CALLBACK: &str = "/v1/connector-accounts/spotify/callback";
 
 #[derive(Clone)]
@@ -227,6 +233,7 @@ fn app(state: AppState) -> Router {
     Router::new()
         .route("/health/ready", get(ready))
         .route("/v1/connector-accounts", get(accounts))
+        .route("/v1/canvas/activity", get(activity_socket::connect))
         .route("/v1/connector-accounts/spotify/start", post(spotify_start))
         .route(CALLBACK, get(spotify_callback))
         .route(

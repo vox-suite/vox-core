@@ -3,11 +3,15 @@ use std::{sync::Arc, time::Duration};
 use chrono::{DateTime, Utc};
 use sea_orm::ConnectionTrait;
 use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
 use uuid::Uuid;
 use vox_connections::providers::{ProviderError, SyncReport};
 
 use super::{ConnectedAccount, ConnectionError, ConnectionService, Result};
-use crate::{backend, column, stmt};
+use crate::{
+    activity::{Activity, TenantActivity},
+    backend, column, stmt,
+};
 
 #[derive(Debug, Serialize)]
 pub struct AccountStatus {
@@ -18,6 +22,8 @@ pub struct AccountStatus {
     pub last_attempt_at: Option<DateTime<Utc>>,
     pub last_synced_at: Option<DateTime<Utc>>,
     pub sync_counts: Option<SyncCounts>,
+    pub last_record_change_id: Option<Uuid>,
+    pub last_record_change_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -38,6 +44,10 @@ impl From<SyncReport> for SyncCounts {
 }
 
 impl ConnectionService {
+    pub fn subscribe_activity(&self) -> broadcast::Receiver<TenantActivity> {
+        self.storage.activity.subscribe()
+    }
+
     pub fn provider_availability(&self) -> (bool, bool) {
         (self.spotify.is_some(), self.playstation.is_some())
     }
@@ -45,9 +55,15 @@ impl ConnectionService {
     pub async fn account_statuses(&self, tenant: Uuid) -> Result<Vec<AccountStatus>> {
         let rows = self.storage.admin.query_all(stmt(
             "SELECT a.instance_id, a.provider, a.account_id, a.display_name, a.sync_counts, a.last_attempt_at, a.last_synced_at,
+             latest.id AS last_record_change_id, latest.recorded_at AS last_record_change_at,
              CASE WHEN a.sync_state = 'running' AND a.sync_deadline <= now() THEN 'failed' ELSE a.sync_state END AS sync_state,
              CASE WHEN a.sync_state = 'running' AND a.sync_deadline <= now() THEN 'interrupted' ELSE a.sync_error END AS sync_error
              FROM vox_connectors.accounts a JOIN vox_storage.bindings b USING (tenant_id, instance_id)
+             LEFT JOIN LATERAL (
+                 SELECT c.id, c.recorded_at FROM vox_storage.changes c
+                 WHERE c.tenant_id = a.tenant_id AND c.instance_id = a.instance_id AND c.recorded_at IS NOT NULL
+                 ORDER BY c.recorded_at DESC, c.id DESC LIMIT 1
+             ) latest ON true
              WHERE a.tenant_id = $1 AND b.active ORDER BY a.provider, a.account_id",
             [tenant.into()],
         )).await.map_err(backend)?;
@@ -60,6 +76,8 @@ impl ConnectionService {
                     sync_error: column(row, "sync_error")?,
                     last_attempt_at: column(row, "last_attempt_at")?,
                     last_synced_at: column(row, "last_synced_at")?,
+                    last_record_change_id: column(row, "last_record_change_id")?,
+                    last_record_change_at: column(row, "last_record_change_at")?,
                     sync_counts: counts
                         .map(serde_json::from_value)
                         .transpose()
@@ -101,6 +119,9 @@ impl ConnectionService {
         if !column::<bool>(&row, "claimed")? {
             return Err(ConnectionError::SyncRunning);
         }
+        self.storage
+            .activity
+            .publish(tenant, Activity::ConnectorStatus);
         let service = Arc::clone(self);
         tokio::spawn(async move {
             if let Err(error) = service.finish_sync(tenant, instance, run).await {
@@ -131,7 +152,8 @@ impl ConnectionService {
             Ok(Err(_)) => (Some("sync_failed"), None),
             Err(_) => (Some("interrupted"), None),
         };
-        self.storage
+        let updated = self
+            .storage
             .admin
             .execute(stmt(
                 "UPDATE vox_connectors.accounts SET sync_run_id = NULL, sync_deadline = NULL,
@@ -149,6 +171,11 @@ impl ConnectionService {
             ))
             .await
             .map_err(backend)?;
+        if updated.rows_affected() > 0 {
+            self.storage
+                .activity
+                .publish(tenant, Activity::ConnectorStatus);
+        }
         Ok(())
     }
 }

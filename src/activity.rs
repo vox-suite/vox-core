@@ -1,0 +1,41 @@
+use serde::Serialize;
+use tokio::sync::broadcast;
+use uuid::Uuid;
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Activity {
+    CanvasActivity {
+        id: Uuid,
+        from: String,
+        to: &'static str,
+        operation: &'static str,
+        count: u32,
+    },
+    ConnectorStatus,
+}
+
+#[derive(Clone, Debug)]
+pub struct TenantActivity {
+    pub tenant: Uuid,
+    pub activity: Activity,
+}
+
+#[derive(Clone)]
+pub(crate) struct ActivityBus(broadcast::Sender<TenantActivity>);
+
+impl Default for ActivityBus {
+    fn default() -> Self {
+        Self(broadcast::channel(256).0)
+    }
+}
+
+impl ActivityBus {
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<TenantActivity> {
+        self.0.subscribe()
+    }
+
+    pub(crate) fn publish(&self, tenant: Uuid, activity: Activity) {
+        let _ = self.0.send(TenantActivity { tenant, activity });
+    }
+}
