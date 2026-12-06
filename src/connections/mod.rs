@@ -1,5 +1,5 @@
 mod credentials;
-mod spotify_link;
+mod oauth_link;
 mod sync_status;
 
 pub use sync_status::AccountStatus;
@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use vox_connections::{
     StorageError,
-    providers::{LinkedAccount, ProviderError, SyncReport, Tokens, playstation, spotify},
+    providers::{
+        LinkedAccount, ProviderError, SyncReport, Tokens, devrev, google, playstation, spotify,
+    },
 };
 
 use crate::{Grant, StorageHost, backend, column, stmt};
@@ -20,7 +22,7 @@ use credentials::Cipher;
 pub enum ConnectionError {
     #[error("connector is unavailable")]
     Unavailable,
-    #[error("Spotify setup expired or was already consumed")]
+    #[error("Connector setup expired or was already consumed")]
     SetupExpired,
     #[error("connector account was not found")]
     NotFound,
@@ -36,19 +38,26 @@ pub enum ConnectionError {
 
 pub type Result<T> = std::result::Result<T, ConnectionError>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Provider {
     Spotify,
     #[serde(rename = "playstation")]
     PlayStation,
+    GoogleCalendar,
+    Gmail,
+    #[serde(rename = "devrev")]
+    DevRev,
 }
 
 impl Provider {
-    fn module(self) -> &'static str {
+    pub fn module(self) -> &'static str {
         match self {
             Self::Spotify => spotify::MODULE,
             Self::PlayStation => playstation::MODULE,
+            Self::GoogleCalendar => "google_calendar",
+            Self::Gmail => "gmail",
+            Self::DevRev => devrev::MODULE,
         }
     }
 
@@ -56,6 +65,17 @@ impl Provider {
         match self {
             Self::Spotify => spotify::PLAYBACK,
             Self::PlayStation => playstation::GAMES,
+            Self::GoogleCalendar => google::Kind::Calendar.resource(),
+            Self::Gmail => google::Kind::Gmail.resource(),
+            Self::DevRev => devrev::WORK,
+        }
+    }
+
+    fn google_kind(self) -> Result<google::Kind> {
+        match self {
+            Self::GoogleCalendar => Ok(google::Kind::Calendar),
+            Self::Gmail => Ok(google::Kind::Gmail),
+            _ => Err(ConnectionError::Unavailable),
         }
     }
 
@@ -63,13 +83,16 @@ impl Provider {
         match column::<String>(row, "provider")?.as_str() {
             spotify::MODULE => Ok(Self::Spotify),
             playstation::MODULE => Ok(Self::PlayStation),
+            "google_calendar" => Ok(Self::GoogleCalendar),
+            "gmail" => Ok(Self::Gmail),
+            devrev::MODULE => Ok(Self::DevRev),
             _ => Err(StorageError::Backend.into()),
         }
     }
 }
 
 #[derive(Debug, Serialize)]
-pub struct SpotifyLink {
+pub struct OAuthLink {
     pub id: Uuid,
     pub url: String,
 }
@@ -126,6 +149,9 @@ pub struct ConnectionService {
     cipher: Cipher,
     spotify: Option<spotify::Client>,
     playstation: Option<playstation::Client>,
+    google: Option<(google::Client, url::Url)>,
+    gmail_enabled: bool,
+    devrev: Option<devrev::Client>,
 }
 
 impl ConnectionService {
@@ -154,7 +180,43 @@ impl ConnectionService {
             cipher: Cipher::new(key)?,
             spotify,
             playstation,
+            google: None,
+            gmail_enabled: false,
+            devrev: None,
         })
+    }
+
+    pub fn with_more_providers(
+        mut self,
+        google: Option<(google::Client, url::Url)>,
+        gmail_enabled: bool,
+        devrev: Option<devrev::Client>,
+    ) -> Self {
+        self.google = google;
+        self.gmail_enabled = gmail_enabled;
+        self.devrev = devrev;
+        self
+    }
+
+    fn google(&self, provider: Provider) -> Result<(&google::Client, &url::Url)> {
+        provider.google_kind()?;
+        if provider == Provider::Gmail && !self.gmail_enabled {
+            return Err(ConnectionError::Unavailable);
+        }
+        self.google
+            .as_ref()
+            .map(|(client, redirect)| (client, redirect))
+            .ok_or(ConnectionError::Unavailable)
+    }
+
+    fn devrev(&self) -> Result<&devrev::Client> {
+        self.devrev.as_ref().ok_or(ConnectionError::Unavailable)
+    }
+
+    pub async fn link_devrev(&self, tenant: Uuid, pat: &str) -> Result<ConnectedAccount> {
+        let linked = self.devrev()?.link(pat).await?;
+        self.save_account(tenant, Provider::DevRev, linked, None)
+            .await
     }
 
     pub async fn link_playstation(&self, tenant: Uuid, npsso: &str) -> Result<ConnectedAccount> {
@@ -193,6 +255,22 @@ impl ConnectionService {
                     .sync(&storage, &account.account_id, &credentials.access_token)
                     .await?
             }
+            Provider::GoogleCalendar | Provider::Gmail => {
+                self.google(account.provider)?
+                    .0
+                    .sync(
+                        account.provider.google_kind()?,
+                        &storage,
+                        &account.account_id,
+                        &credentials.access_token,
+                    )
+                    .await?
+            }
+            Provider::DevRev => {
+                self.devrev()?
+                    .sync(&storage, &account.account_id, &credentials.access_token)
+                    .await?
+            }
         };
         Ok(report)
     }
@@ -212,12 +290,14 @@ impl ConnectionService {
         tenant: Uuid,
         provider: Provider,
         linked: LinkedAccount,
-        spotify_setup: Option<Uuid>,
+        oauth_setup: Option<Uuid>,
     ) -> Result<ConnectedAccount> {
         let credentials = Credentials::from_tokens(linked.tokens)?;
         let manifest = match provider {
             Provider::Spotify => spotify::manifest(),
             Provider::PlayStation => playstation::manifest(),
+            Provider::GoogleCalendar | Provider::Gmail => provider.google_kind()?.manifest(),
+            Provider::DevRev => devrev::manifest(),
         };
         self.storage.provision(&manifest).await?;
 
@@ -273,11 +353,11 @@ impl ConnectionService {
                 display_name.clone().into(), ciphertext.into(),
             ],
         )).await.map_err(backend)?;
-        if let Some(setup) = spotify_setup {
+        if let Some(setup) = oauth_setup {
             tx.execute(stmt(
                 "UPDATE vox_connectors.spotify_links SET status = 'authorized', authorization_ciphertext = NULL
-                 WHERE tenant_id = $1 AND id = $2 AND status = 'exchanging'",
-                [tenant.into(), setup.into()],
+                 WHERE tenant_id = $1 AND id = $2 AND provider = $3 AND status = 'exchanging'",
+                [tenant.into(), setup.into(), provider.module().into()],
             )).await.map_err(backend)?;
         }
         tx.commit().await.map_err(backend)?;
@@ -309,7 +389,9 @@ impl ConnectionService {
         let mut credentials: Credentials =
             self.cipher.open(&context, column(&row, "credentials")?)?;
         let now = Utc::now();
-        if force || credentials.access_expires_at <= now + TimeDelta::seconds(60) {
+        if account.provider != Provider::DevRev
+            && (force || credentials.access_expires_at <= now + TimeDelta::seconds(60))
+        {
             if credentials
                 .refresh_expires_at
                 .is_some_and(|expiry| expiry <= now)
@@ -323,6 +405,13 @@ impl ConnectionService {
                         .refresh(&credentials.refresh_token)
                         .await?
                 }
+                Provider::GoogleCalendar | Provider::Gmail => {
+                    self.google(account.provider)?
+                        .0
+                        .refresh(account.provider.google_kind()?, &credentials.refresh_token)
+                        .await?
+                }
+                Provider::DevRev => return Err(ProviderError::ReconnectRequired.into()),
             };
             credentials = Credentials::from_tokens(refreshed)?;
             let ciphertext = self.cipher.seal(&context, &credentials)?;

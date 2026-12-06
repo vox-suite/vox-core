@@ -42,16 +42,41 @@ def verify(core, bridge, test_fixtures):
         user = {"Authorization": "Bearer fixture-user"}
         other_user = {"Authorization": "Bearer other-fixture-user"}
         accounts = json.loads(request(accounts_api, headers=user))
-        assert accounts == {"accounts": [], "providers": {"spotify": True, "playstation": False}}
+        assert accounts == {"accounts": [], "providers": {"spotify": True, "playstation": False, "google_calendar": True, "gmail": True, "devrev": True}}
         setup = json.loads(request(f"{accounts_api}/spotify/start", headers=user, method="POST"))
         authorize = urlparse(setup["url"])
         assert authorize.netloc == "accounts.spotify.com"
-        assert parse_qs(authorize.query)["code_challenge_method"] == ["S256"]
+        authorization = parse_qs(authorize.query)
+        assert authorization["code_challenge_method"] == ["S256"]
+        redirect = urlparse(authorization["redirect_uri"][0])
+        assert redirect.path == "/v1/connectors/spotify/callback"
+        callback = request(f"{core}{redirect.path}?state=unknown", 400)
+        assert b"Spotify setup could not be completed" in callback
         setup_api = f"{accounts_api}/spotify/setup/{uuid.UUID(setup['id'])}"
         assert json.loads(request(setup_api, headers=user))["status"] == "pending"
         request(setup_api, 404, headers=other_user)
         request(setup_api, 204, headers=user, method="DELETE")
         assert json.loads(request(setup_api, headers=user))["status"] == "cancelled"
+        for provider, scope in (
+            ("google_calendar", "https://www.googleapis.com/auth/calendar.events.readonly"),
+            ("gmail", "https://www.googleapis.com/auth/gmail.metadata"),
+        ):
+            setup = json.loads(request(f"{accounts_api}/{provider}/start", headers=user, method="POST"))
+            authorize = urlparse(setup["url"])
+            params = parse_qs(authorize.query)
+            assert authorize.netloc == "accounts.google.com"
+            assert scope in params["scope"][0].split()
+            assert params["code_challenge_method"] == ["S256"]
+            status_url = f"{accounts_api}/{provider}/setup/{uuid.UUID(setup['id'])}"
+            request(status_url, 404, headers=other_user)
+            request(f"{accounts_api}/spotify/setup/{setup['id']}", 404, headers=user)
+            request(f"{core}/v1/connectors/spotify/callback?{urlencode({'state': params['state'][0]})}", 400)
+            assert json.loads(request(status_url, headers=user))["status"] == "pending"
+            request(f"{core}/v1/connectors/google/callback?{urlencode({'state': params['state'][0]})}", 400)
+            assert json.loads(request(status_url, headers=user))["status"] == "failed"
+
+        request(f"{accounts_api}/devrev/link", 401, headers={"Content-Type": "application/json"},
+                data=b'{"pat":"fixture"}', method="POST")
         request(f"{accounts_api}/{uuid.uuid4()}/sync", 404, headers=user, method="POST")
 
         signed = "https://voice.example.test/twilio/voice"

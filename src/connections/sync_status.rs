@@ -48,8 +48,14 @@ impl ConnectionService {
         self.storage.activity.subscribe()
     }
 
-    pub fn provider_availability(&self) -> (bool, bool) {
-        (self.spotify.is_some(), self.playstation.is_some())
+    pub fn provider_availability(&self) -> serde_json::Value {
+        serde_json::json!({
+            "spotify": self.spotify.is_some(),
+            "playstation": self.playstation.is_some(),
+            "google_calendar": self.google.is_some(),
+            "gmail": self.google.is_some() && self.gmail_enabled,
+            "devrev": self.devrev.is_some(),
+        })
     }
 
     pub async fn account_statuses(&self, tenant: Uuid) -> Result<Vec<AccountStatus>> {

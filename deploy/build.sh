@@ -5,6 +5,12 @@ core=$(cd "$(dirname "$0")/.." && pwd)
 bridge=$(cd "${1:?Bridge checkout required}" && pwd)
 shared=$(cd "${2:?Shared checkout required}" && pwd)
 bundle=${3:?Bundle directory required}
+platform=${VOX_RELEASE_PLATFORM:-linux/arm64}
+case "$platform" in
+  linux/amd64|linux/arm64) ;;
+  *) printf 'Unsupported release platform: %s\n' "$platform" >&2; exit 1 ;;
+esac
+arch=${platform#linux/}
 mkdir -p "$bundle/migrations"
 
 core_rev=$(git -C "$core" rev-parse HEAD)
@@ -18,7 +24,7 @@ for repo in core bridge; do
   context=$(mktemp -d)
   trap 'rm -rf "$context"' EXIT
   cp -R "${!repo}/src" "${!repo}/Cargo.toml" "${!repo}/Cargo.lock" "$context"
-  docker build --platform linux/arm64 -f "$core/deploy/Dockerfile" --build-arg "BIN=$bin" -t "vox-$repo:$rev" "$context"
+  docker build --platform "$platform" -f "$core/deploy/Dockerfile" --build-arg "BIN=$bin" -t "vox-$repo:$rev-$arch" "$context"
   rm -rf "$context"
   trap - EXIT
 done
@@ -27,5 +33,5 @@ cp "$core"/supabase/migrations/*.sql "$bundle/migrations/"
 git -C "$shared" show "$bridge_shared_rev:crates/vox-db/migrations/2026-11-05-113708-0000_create_voice_sessions/up.sql" \
   > "$bundle/migrations/20261105000000_voice_sessions.sql"
 cp "$core/deploy/"{compose.yaml,gcloud-env.py,migrate.sh,smoke.py,release.sh,supabase-ca.crt} "$bundle/"
-printf 'VOX_CORE_IMAGE=vox-core:%s\nVOX_BRIDGE_IMAGE=vox-bridge:%s\n' "$core_rev" "$bridge_rev" > "$bundle/images.env"
-docker save "vox-core:$core_rev" "vox-bridge:$bridge_rev" | gzip > "$bundle/images.tar.gz"
+printf 'VOX_CORE_IMAGE=vox-core:%s-%s\nVOX_BRIDGE_IMAGE=vox-bridge:%s-%s\n' "$core_rev" "$arch" "$bridge_rev" "$arch" > "$bundle/images.env"
+docker save "vox-core:$core_rev-$arch" "vox-bridge:$bridge_rev-$arch" | gzip > "$bundle/images.tar.gz"

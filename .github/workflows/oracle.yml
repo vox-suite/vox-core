@@ -1,11 +1,16 @@
-name: Vox ARM64 release
+name: Vox Oracle release
 
 on:
   pull_request:
   push:
-    branches: [main, codex/greenfield-storage]
+    branches: [main, codex/greenfield-storage, deploy/oracle]
   workflow_dispatch:
     inputs:
+      platform:
+        description: CPU architecture of the Oracle VM
+        type: choice
+        options: [linux/amd64, linux/arm64]
+        default: linux/amd64
       deploy:
         description: Deploy the verified release to Oracle
         type: boolean
@@ -16,7 +21,7 @@ permissions:
 
 jobs:
   verify:
-    runs-on: ubuntu-24.04-arm
+    runs-on: ${{ (inputs.platform == 'linux/amd64' || github.ref == 'refs/heads/deploy/oracle') && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
@@ -37,14 +42,16 @@ jobs:
           persist-credentials: false
       - name: Install Rust
         run: rustup default 1.99.1
-      - name: Build the ARM64 release
+      - name: Build the release
+        env:
+          VOX_RELEASE_PLATFORM: ${{ github.ref == 'refs/heads/deploy/oracle' && 'linux/amd64' || inputs.platform || 'linux/arm64' }}
         run: bash core/deploy/build.sh bridge shared release
       - name: Verify Core, Connections, and Bridge against Supabase Postgres
         run: bash core/deploy/verify.sh release
       - name: Upload verified release
         uses: actions/upload-artifact@v4
         with:
-          name: vox-arm64
+          name: vox-oracle-release
           path: |
             release/images.tar.gz
             release/images.env
@@ -60,7 +67,7 @@ jobs:
           retention-days: 7
 
   deploy:
-    if: github.event_name == 'workflow_dispatch' && inputs.deploy
+    if: github.ref == 'refs/heads/deploy/oracle' && (github.event_name == 'push' || inputs.deploy)
     needs: verify
     runs-on: ubuntu-24.04
     permissions:
@@ -74,7 +81,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: vox-arm64
+          name: vox-oracle-release
           path: release
       - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@v3
@@ -89,6 +96,9 @@ jobs:
           VOX_BRIDGE_HOST: ${{ vars.VOX_BRIDGE_HOST }}
           SPOTIFY_REDIRECT_URI: ${{ vars.SPOTIFY_REDIRECT_URI }}
           PSN_REDIRECT_URI: ${{ vars.PSN_REDIRECT_URI }}
+          GOOGLE_CONNECTOR_REDIRECT_URI: ${{ vars.GOOGLE_CONNECTOR_REDIRECT_URI }}
+          VOX_GMAIL_ENABLED: ${{ vars.VOX_GMAIL_ENABLED }}
+          VOX_DEVREV_ENABLED: ${{ vars.VOX_DEVREV_ENABLED }}
         run: python3 release/gcloud-env.py release
       - name: Install the verified release over SSH
         env:

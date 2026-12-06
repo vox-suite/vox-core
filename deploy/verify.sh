@@ -8,7 +8,12 @@ mkdir "$bundle/verification"
 fixture="$bundle/verification"
 cat > "$bundle/core.env" <<'CONFIG'
 SPOTIFY_CLIENT_ID=fixture-client
-SPOTIFY_REDIRECT_URI=http://127.0.0.1:8787/v1/connector-accounts/spotify/callback
+SPOTIFY_REDIRECT_URI=http://127.0.0.1:8787/v1/connectors/spotify/callback
+GOOGLE_CONNECTOR_REDIRECT_URI=https://api.example.test/v1/connectors/google/callback
+GOOGLE_CLIENT_ID=google-fixture.apps.googleusercontent.com
+GOOGLE_CLIENT_SECRET=google-fixture
+VOX_GMAIL_ENABLED=true
+VOX_DEVREV_ENABLED=true
 CONFIG
 cat > "$fixture/stack.env" <<'CONFIG'
 VOX_DB_PASSWORD=local-admin

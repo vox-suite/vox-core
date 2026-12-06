@@ -1,0 +1,17 @@
+api.callvox.in {
+	encode gzip
+
+	@core path /health/ready /v1/*
+	handle @core {
+		reverse_proxy 127.0.0.1:8787
+	}
+
+	@bridge path /twilio/voice /twilio/media
+	handle @bridge {
+		reverse_proxy 127.0.0.1:8080
+	}
+
+	handle {
+		respond 404
+	}
+}

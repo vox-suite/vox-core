@@ -15,13 +15,27 @@ Apply the Supabase migrations as the database owner. Run `cargo run --locked --b
 | `VOX_STORAGE_ADMIN_URL`, `VOX_STORAGE_RUNTIME_URL` | Owner and restricted runtime Postgres connections |
 | `VOX_CONNECTOR_KEY` | A stable random 32-byte key encoded as 64 hex characters |
 | `VOX_SUPABASE_URL`, `VOX_SUPABASE_ANON_KEY` | The Supabase Auth project used by Desktop |
-| `SPOTIFY_CLIENT_ID`, `SPOTIFY_REDIRECT_URI` | Spotify application's client ID and registered URL ending in `/v1/connector-accounts/spotify/callback` |
+| `SPOTIFY_CLIENT_ID`, `SPOTIFY_REDIRECT_URI` | Spotify application client ID and exact registered callback URL. Production uses `https://api.callvox.in/v1/connectors/spotify/callback`. The `/v1/connector-accounts/spotify/callback` path also works for existing configurations. |
 | `PSN_CLIENT_ID`, `PSN_CLIENT_SECRET`, `PSN_REDIRECT_URI` | Authorized Sony client credentials and redirect URI |
 | `VOX_CONNECTOR_BIND` | Listen address, defaults to `127.0.0.1:8787` |
 
 Set Desktop's `VOX_CONNECTOR_API_URL` to this server, or route `/v1/connector-accounts` and its subpaths to it at Desktop's existing Core origin. Spotify redirects to the connector server. Desktop polls the authenticated setup and account status. Core verifies the Supabase session, resolves the tenant, and isolates each account's sync. Manual sync results and timestamps persist in Postgres.
 
 The credential and pending setup tables remain private to Core. Automatic scheduling and disconnect with data removal are separate steps. Spotify requires deletion of a user's personal data on disconnect before rollout. [Spotify Developer Policy](https://developer.spotify.com/policy)
+
+## Calendar, Gmail, and DevRev accounts
+
+Google Calendar uses read-only event access and the primary calendar. Gmail
+uses metadata access and fetches recent message subjects, senders, timestamps,
+and labels. Configure the Google OAuth application with the redirect
+`https://api.callvox.in/v1/connectors/google/callback`. The two connectors
+request their scopes separately. Google may require consent screen approval
+for the account and scope.
+
+DevRev uses a per-user personal access token entered in Desktop and encrypted
+by Core. Vox reads assigned work only and stores its identifier, type, and
+timestamps. The connector does not create or update work. Replace the token
+in Desktop when it expires.
 
 ## Storage boundary
 
@@ -31,18 +45,30 @@ A manifest declares the resource fields and their version. Provision it through 
 
 Integers and exact decimals use strings in the JSON contract. Decimals are limited to the precision supported by Rust Decimal. PostgreSQL timestamps have microsecond precision, so inputs with smaller nonzero fractions are rejected. A delete keeps a tombstone and reserves the provider key.
 
-## Oracle ARM64 releases
+## Oracle releases
 
-The [ARM64 workflow](.github/workflows/oracle.yml) builds Core with the pinned
+The [Oracle workflow](.github/workflows/oracle.yml) builds Core with the pinned
 Connections library and builds Bridge with its pinned Shared database crate.
 It validates the release against isolated Supabase Postgres before uploading a
 bundle. CI uses a local Auth fixture and signs a synthetic Twilio webhook.
 The storage test checks CRUD, a retried write, and tenant isolation.
 
-An OCI Always Free A1 VM with 2 OCPUs and 12 GB RAM can run the stack. Use an
-ARM64 Ubuntu host with Docker Compose v2.20 or newer and Python 3. The release
+Use an Ubuntu host with Docker Compose v2.20 or newer and Python 3. Select
+`linux/amd64` for an Oracle E2 Micro VM or `linux/arm64` for Ampere A1. The release
 uses the linked `vox-core` Supabase project with the session pooler. Bridge and
 Core verify the pooler with the included [Supabase CA](https://supabase.com/docs/guides/platform/ssl-enforcement).
+
+Deploy a verified Core revision to the Mumbai AMD64 VM by updating the
+deployment branch from that revision:
+
+```sh
+git push origin HEAD:refs/heads/deploy/oracle
+```
+
+The `Vox Oracle release` workflow builds and verifies the release, retrieves
+runtime credentials from Google Secret Manager, and switches the VM to the
+new bundle after its health checks. A rejected non-fast-forward push needs
+the deployment branch changes reconciled locally before retrying.
 
 Configure the `oracle` GitHub environment with `VOX_SSH_TARGET` as a variable
 and `VOX_SSH_KEY` and `VOX_SSH_KNOWN_HOSTS` as secrets. Verify the host key
@@ -59,9 +85,9 @@ both services before switching the current bundle. Keep database backups and
 the stable `VOX_ORACLE_DATABASE_SECRETS` key independently of the VM. Keep
 schema changes compatible with the previous release for rollback.
 
-Core and Bridge bind published ports to loopback. For public ingress, terminate
-HTTPS on the VM and proxy the Core host to port 8787 and the Bridge host to port
-8080. Build Desktop with `VOX_AUTH_MODE=supabase` and
+Core and Bridge bind published ports to loopback. On the Oracle host, install
+[the Caddy config](deploy/Caddyfile) to serve Core and the Twilio endpoints over
+HTTPS at `api.callvox.in`. Build Desktop with `VOX_AUTH_MODE=supabase` and
 `VOX_CONNECTOR_API_URL` set to Core's HTTPS origin. Set the Twilio
 voice webhook to the Bridge origin plus `/twilio/voice`. The Bridge proxy must
 forward WebSocket upgrades on `/twilio/media`. Keep Postgres off the public

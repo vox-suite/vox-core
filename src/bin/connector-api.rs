@@ -11,10 +11,10 @@ use axum::{
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
-use vox_connections::providers::{ProviderError, playstation, spotify};
+use vox_connections::providers::{ProviderError, devrev, google, playstation, spotify};
 use vox_core::{
     StorageHost,
-    connections::{ConnectionError, ConnectionService},
+    connections::{ConnectionError, ConnectionService, OAuthLink, Provider},
 };
 
 #[path = "connector-api/activity_socket.rs"]
@@ -24,6 +24,8 @@ mod activity_socket;
 mod activity_test;
 
 const CALLBACK: &str = "/v1/connector-accounts/spotify/callback";
+const REGISTERED_SPOTIFY_CALLBACK: &str = "/v1/connectors/spotify/callback";
+const GOOGLE_CALLBACK: &str = "/v1/connectors/google/callback";
 
 #[derive(Clone)]
 struct AppState {
@@ -125,18 +127,20 @@ async fn accounts(
     State(state): State<AppState>,
     Tenant(tenant): Tenant,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let (spotify, playstation) = state.service.provider_availability();
     Ok(Json(json!({
-        "providers": { "spotify": spotify, "playstation": playstation },
+        "providers": state.service.provider_availability(),
         "accounts": state.service.account_statuses(tenant).await?,
     })))
 }
 
-async fn spotify_start(
+async fn oauth_start(
     State(state): State<AppState>,
     Tenant(tenant): Tenant,
-) -> Result<Json<vox_core::connections::SpotifyLink>, ApiError> {
-    Ok(Json(state.service.begin_spotify_link(tenant).await?))
+    Path(provider): Path<Provider>,
+) -> Result<Json<OAuthLink>, ApiError> {
+    Ok(Json(
+        state.service.begin_oauth_link(tenant, provider).await?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -149,16 +153,25 @@ async fn spotify_callback(
     State(state): State<AppState>,
     Query(query): Query<Callback>,
 ) -> Response {
+    oauth_callback(state, query, false).await
+}
+
+async fn google_callback(State(state): State<AppState>, Query(query): Query<Callback>) -> Response {
+    oauth_callback(state, query, true).await
+}
+
+async fn oauth_callback(state: AppState, query: Callback, google: bool) -> Response {
+    let provider = if google { "Google" } else { "Spotify" };
     let result = state
         .service
-        .spotify_callback(&query.state, query.code.as_deref())
+        .oauth_callback(google, &query.state, query.code.as_deref())
         .await;
     let (status, heading) = if result.is_ok() {
-        (StatusCode::OK, "Spotify connected")
+        (StatusCode::OK, format!("{provider} connected"))
     } else {
         (
             StatusCode::BAD_REQUEST,
-            "Spotify setup could not be completed",
+            format!("{provider} setup could not be completed"),
         )
     };
     let html = format!(
@@ -178,22 +191,25 @@ async fn spotify_callback(
         .into_response()
 }
 
-async fn spotify_status(
+async fn oauth_status(
     State(state): State<AppState>,
     Tenant(tenant): Tenant,
-    Path(setup): Path<Uuid>,
+    Path((provider, setup)): Path<(Provider, Uuid)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     Ok(Json(
-        json!({ "status": state.service.spotify_link_status(tenant, setup).await? }),
+        json!({ "status": state.service.oauth_link_status(tenant, provider, setup).await? }),
     ))
 }
 
-async fn spotify_cancel(
+async fn oauth_cancel(
     State(state): State<AppState>,
     Tenant(tenant): Tenant,
-    Path(setup): Path<Uuid>,
+    Path((provider, setup)): Path<(Provider, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
-    state.service.cancel_spotify_link(tenant, setup).await?;
+    state
+        .service
+        .cancel_oauth_link(tenant, provider, setup)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -210,6 +226,19 @@ async fn playstation_link(
     Ok(Json(
         state.service.link_playstation(tenant, &input.npsso).await?,
     ))
+}
+
+#[derive(Deserialize)]
+struct DevRevLink {
+    pat: String,
+}
+
+async fn devrev_link(
+    State(state): State<AppState>,
+    Tenant(tenant): Tenant,
+    Json(input): Json<DevRevLink>,
+) -> Result<Json<vox_core::connections::ConnectedAccount>, ApiError> {
+    Ok(Json(state.service.link_devrev(tenant, &input.pat).await?))
 }
 
 async fn sync(
@@ -234,18 +263,21 @@ fn app(state: AppState) -> Router {
         .route("/health/ready", get(ready))
         .route("/v1/connector-accounts", get(accounts))
         .route("/v1/canvas/activity", get(activity_socket::connect))
-        .route("/v1/connector-accounts/spotify/start", post(spotify_start))
+        .route("/v1/connector-accounts/{provider}/start", post(oauth_start))
         .route(CALLBACK, get(spotify_callback))
+        .route(REGISTERED_SPOTIFY_CALLBACK, get(spotify_callback))
+        .route(GOOGLE_CALLBACK, get(google_callback))
+        .route("/v1/connector-accounts/devrev/link", post(devrev_link))
         .route(
-            "/v1/connector-accounts/spotify/setup/{setup}",
-            get(spotify_status).delete(spotify_cancel),
+            "/v1/connector-accounts/{provider}/setup/{setup}",
+            get(oauth_status).delete(oauth_cancel),
         )
         .route(
             "/v1/connector-accounts/playstation/link",
             post(playstation_link),
         )
         .route("/v1/connector-accounts/{instance}/sync", post(sync))
-        .layer(DefaultBodyLimit::max(4096))
+        .layer(DefaultBodyLimit::max(12 * 1024))
         .layer(middleware::map_response(no_store))
         .with_state(state)
 }
@@ -279,7 +311,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let spotify = if let Ok(client_id) = env::var("SPOTIFY_CLIENT_ID") {
         let callback = required("SPOTIFY_REDIRECT_URI")?;
         let parsed = url::Url::parse(&callback)?;
-        if parsed.path() != CALLBACK || parsed.query().is_some() {
+        if ![CALLBACK, REGISTERED_SPOTIFY_CALLBACK].contains(&parsed.path())
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
             return Err("SPOTIFY_REDIRECT_URI must point to the connector API callback".into());
         }
         Some(spotify::Client::new(&client_id, &callback)?)
@@ -295,8 +330,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    let google = if let Ok(callback) = env::var("GOOGLE_CONNECTOR_REDIRECT_URI") {
+        let url = url::Url::parse(&callback)?;
+        if url.scheme() != "https"
+            || !url.has_host()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.path() != GOOGLE_CALLBACK
+            || url.fragment().is_some()
+            || url.query().is_some()
+        {
+            return Err(
+                "GOOGLE_CONNECTOR_REDIRECT_URI must be the HTTPS Google connector callback".into(),
+            );
+        }
+        Some((
+            google::Client::new(
+                &required("GOOGLE_CLIENT_ID")?,
+                &required("GOOGLE_CLIENT_SECRET")?,
+            )?,
+            url,
+        ))
+    } else {
+        None
+    };
+    let gmail = env::var("VOX_GMAIL_ENABLED").as_deref() == Ok("true");
+    let devrev = if env::var("VOX_DEVREV_ENABLED").as_deref() == Ok("true") {
+        Some(devrev::Client::new()?)
+    } else {
+        None
+    };
     let storage = StorageHost::connect(&admin, &runtime).await?;
-    let service = Arc::new(ConnectionService::new(storage, &key, spotify, playstation)?);
+    let service = Arc::new(
+        ConnectionService::new(storage, &key, spotify, playstation)?
+            .with_more_providers(google, gmail, devrev),
+    );
     let state = AppState {
         service,
         auth_user_url,

@@ -63,6 +63,15 @@ def main(destination):
             PSN_CLIENT_SECRET=secret("PSN_CLIENT_SECRET"),
             PSN_REDIRECT_URI=redirect,
         )
+    if redirect := os.environ.get("GOOGLE_CONNECTOR_REDIRECT_URI"):
+        provider.update(
+            GOOGLE_CLIENT_ID=secret("GOOGLE_OAUTH_CLIENT_ID"),
+            GOOGLE_CLIENT_SECRET=secret("GOOGLE_CLIENT_SECRET"),
+            GOOGLE_CONNECTOR_REDIRECT_URI=redirect,
+        )
+    for flag in ("VOX_GMAIL_ENABLED", "VOX_DEVREV_ENABLED"):
+        if os.environ.get(flag) == "true":
+            provider[flag] = "true"
     write_env(destination / "stack.env", {
         "VOX_STORAGE_ADMIN_URL": admin_url,
         "VOX_STORAGE_RUNTIME_URL": runtime_url("vox_runtime", keys["VOX_RUNTIME_PASSWORD"], params),
