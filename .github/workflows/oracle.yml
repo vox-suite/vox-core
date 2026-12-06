@@ -1,0 +1,93 @@
+name: Vox ARM64 release
+
+on:
+  pull_request:
+  push:
+    branches: [main, codex/greenfield-storage]
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: Deploy the verified release to Oracle
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: core
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: vox-suite/vox-bridge
+          ref: 8ec8193f7bbe32b330b5edd560ed76d1b4720628
+          path: bridge
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: vox-suite/vox-shared
+          ref: 7e8528283510b6668dc4a844ae782818e804d04c
+          path: shared
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup default 1.99.1
+      - name: Build the ARM64 release
+        run: bash core/deploy/build.sh bridge shared release
+      - name: Verify Core, Connections, and Bridge against Supabase Postgres
+        run: bash core/deploy/verify.sh release
+      - name: Upload verified release
+        uses: actions/upload-artifact@v4
+        with:
+          name: vox-arm64
+          path: |
+            release/images.tar.gz
+            release/images.env
+            release/compose.yaml
+            release/migrate.sh
+            release/migrations/*.sql
+            release/release.sh
+            release/smoke.py
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  deploy:
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy
+    needs: verify
+    runs-on: ubuntu-24.04
+    environment: oracle
+    concurrency:
+      group: vox-oracle
+      cancel-in-progress: false
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: vox-arm64
+          path: release
+      - name: Install the verified release over SSH
+        env:
+          VOX_SSH_TARGET: ${{ vars.VOX_SSH_TARGET }}
+          VOX_SSH_KEY: ${{ secrets.VOX_SSH_KEY }}
+          VOX_SSH_KNOWN_HOSTS: ${{ secrets.VOX_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          [[ "$VOX_SSH_TARGET" =~ ^[a-z_][a-z0-9_-]*@[A-Za-z0-9][A-Za-z0-9.-]*$ ]]
+          test -n "$VOX_SSH_KEY" && test -n "$VOX_SSH_KNOWN_HOSTS"
+          umask 077
+          mkdir -p ~/.ssh
+          printf '%s\n' "$VOX_SSH_KEY" > ~/.ssh/vox
+          printf '%s\n' "$VOX_SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          release="vox/releases/$GITHUB_SHA-$GITHUB_RUN_ATTEMPT"
+          args=(-o BatchMode=yes -o StrictHostKeyChecking=yes -i ~/.ssh/vox)
+          # shellcheck disable=SC2029
+          ssh "${args[@]}" "$VOX_SSH_TARGET" "mkdir -p '$release'"
+          scp "${args[@]}" -r release/. "$VOX_SSH_TARGET:$release/"
+          # shellcheck disable=SC2029
+          ssh "${args[@]}" "$VOX_SSH_TARGET" "bash '$release/release.sh'"

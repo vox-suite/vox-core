@@ -129,6 +129,20 @@ pub struct ConnectionService {
 }
 
 impl ConnectionService {
+    pub async fn ready(&self) -> Result<()> {
+        self.storage
+            .admin
+            .execute(stmt("SELECT 1 FROM vox_connectors.accounts LIMIT 0", []))
+            .await
+            .map_err(backend)?;
+        self.storage
+            .runtime
+            .execute(stmt("SELECT 1", []))
+            .await
+            .map_err(backend)?;
+        Ok(())
+    }
+
     pub fn new(
         storage: StorageHost,
         key: &[u8; 32],

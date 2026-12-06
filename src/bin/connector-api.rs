@@ -225,6 +225,7 @@ async fn no_store(mut response: Response) -> Response {
 
 fn app(state: AppState) -> Router {
     Router::new()
+        .route("/health/ready", get(ready))
         .route("/v1/connector-accounts", get(accounts))
         .route("/v1/connector-accounts/spotify/start", post(spotify_start))
         .route(CALLBACK, get(spotify_callback))
@@ -240,6 +241,13 @@ fn app(state: AppState) -> Router {
         .layer(DefaultBodyLimit::max(4096))
         .layer(middleware::map_response(no_store))
         .with_state(state)
+}
+
+async fn ready(State(state): State<AppState>) -> StatusCode {
+    match tokio::time::timeout(Duration::from_secs(2), state.service.ready()).await {
+        Ok(Ok(())) => StatusCode::OK,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    }
 }
 
 fn required(name: &str) -> Result<String, String> {

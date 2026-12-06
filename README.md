@@ -30,3 +30,37 @@ Apply the migration using the database owner, then give a separate backend login
 A manifest declares the resource fields and their version. Provision it through trusted host code before issuing grants. The host derives the tenant and instance scope for every operation. Additive upgrades can add optional nullable fields. Writes commit the record, retry receipt where applicable, and change reference together. The outbox dispatcher and retention policy belong to a later phase.
 
 Integers and exact decimals use strings in the JSON contract. Decimals are limited to the precision supported by Rust Decimal. PostgreSQL timestamps have microsecond precision, so inputs with smaller nonzero fractions are rejected. A delete keeps a tombstone and reserves the provider key.
+
+## Oracle ARM64 releases
+
+The [ARM64 workflow](.github/workflows/oracle.yml) builds Core with the pinned
+Connections library and builds Bridge with its pinned Shared database crate.
+It validates the release against isolated Supabase Postgres before uploading a
+bundle. CI uses a local Auth fixture and signs a synthetic Twilio webhook.
+The storage test checks CRUD, a retried write, and tenant isolation.
+
+An OCI Always Free A1 VM with 2 OCPUs and 12 GB RAM can run the stack. Use an
+ARM64 Ubuntu host with Docker Compose v2 and Python 3. The Compose deployment
+owns a fresh Supabase Postgres volume. Keep database backups and the original
+credential encryption key independently of the VM.
+
+Configure the `oracle` GitHub environment with `VOX_SSH_TARGET` as a variable
+and `VOX_SSH_KEY` and `VOX_SSH_KNOWN_HOSTS` as secrets. Verify the host key
+before pinning it. On the VM, create `~/vox/stack.env` from
+[the example](deploy/stack.env.example) and create `~/vox/core.env` for optional
+provider settings. Keep both files readable only by the deployment user.
+Keep the deployment passwords stable between releases.
+
+The workflow's **Deploy** option sends a verified bundle to the VM. The
+deployment serializes releases, applies versioned migrations, and checks
+both services before switching the current bundle. It can restart the
+previous release after a failed health check. Keep schema changes compatible
+with that previous release.
+
+Core and Bridge bind published ports to loopback. For public ingress, terminate
+HTTPS on the VM and proxy the Core host to port 8787 and the Bridge host to port
+8080. Point `VOX_CONNECTOR_API_URL` at Core's HTTPS origin and set the Twilio
+voice webhook to the Bridge origin plus `/twilio/voice`. The Bridge proxy must
+forward WebSocket upgrades on `/twilio/media`. Keep Postgres off the public
+network. Provider callbacks need their registered HTTPS URLs before enabling
+their credentials.

@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+bundle=$(cd "${1:?Bundle directory required}" && pwd)
+project="vox-e2e-$$"
+mkdir "$bundle/verification"
+fixture="$bundle/verification"
+cat > "$bundle/core.env" <<'CONFIG'
+SPOTIFY_CLIENT_ID=fixture-client
+SPOTIFY_REDIRECT_URI=http://127.0.0.1:8787/v1/connector-accounts/spotify/callback
+CONFIG
+cat > "$fixture/stack.env" <<'CONFIG'
+VOX_DB_PASSWORD=local-admin
+VOX_RUNTIME_PASSWORD=local-runtime
+VOX_BRIDGE_PASSWORD=local-voice
+VOX_SUPABASE_URL=http://auth-fixture:9000
+VOX_SUPABASE_ANON_KEY=fixture-anon
+VOX_CONNECTOR_KEY=0000000000000000000000000000000000000000000000000000000000000001
+VOX_BRIDGE_HOST=voice.example.test
+TWILIO_AUTH_TOKEN=local-twilio-token
+ASSEMBLY_AI_API_KEY=unused-local-key
+VOX_CORE_PORT=0
+VOX_BRIDGE_PORT=0
+CONFIG
+cat > "$fixture/compose.yaml" <<'CONFIG'
+services:
+  db:
+    ports: ["127.0.0.1::5432"]
+  auth-fixture:
+    image: python:3.13-slim
+    command: [python, /smoke.py, --serve-auth-fixture]
+    volumes:
+      - ./smoke.py:/smoke.py:ro
+CONFIG
+compose() {
+  docker compose --project-name "$project" --env-file "$fixture/stack.env" \
+    --env-file "$bundle/images.env" -f "$bundle/compose.yaml" -f "$fixture/compose.yaml" "$@"
+}
+trap 'compose down -v >/dev/null' EXIT
+if ! compose up -d --wait --wait-timeout 150; then
+  compose logs --tail=35
+  exit 1
+fi
+TWILIO_AUTH_TOKEN=local-twilio-token python3 "$bundle/smoke.py" --test-fixtures \
+  --core "http://$(compose port core 8787)" --bridge "http://$(compose port bridge 8080)"
+# Running the migrator twice also verifies its deployment retry behavior.
+compose run --rm migrate
+db=$(compose port db 5432)
+VOX_TEST_ADMIN_URL="postgres://postgres:local-admin@$db/postgres" \
+VOX_TEST_RUNTIME_URL="postgres://vox_runtime:local-runtime@$db/postgres" \
+cargo test --locked --manifest-path "$(dirname "$0")/../Cargo.toml" --test storage_e2e -- --ignored

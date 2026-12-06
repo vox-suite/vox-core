@@ -1,0 +1,103 @@
+import argparse
+import base64
+import hashlib
+import hmac
+import json
+import os
+import uuid
+import xml.etree.ElementTree as xml
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.request import Request, urlopen
+
+
+def request(url, expected=200, *, data=None, headers=None, method=None):
+    try:
+        with urlopen(
+            Request(url, data=data, headers=headers or {}, method=method), timeout=10
+        ) as response:
+            assert response.status == expected, (url, response.status)
+            return response.read()
+    except HTTPError as error:
+        assert error.code == expected, (url, error.code)
+        return error.read()
+
+
+def verify(core, bridge, test_fixtures):
+    request(f"{core}/health/ready")
+    request(f"{bridge}/health/ready")
+    accounts_api = f"{core}/v1/connector-accounts"
+    request(accounts_api, 401)
+    webhook = f"{bridge}/twilio/voice"
+    fields = {"AccountSid": "AC" + uuid.uuid4().hex, "CallSid": "CA" + uuid.uuid4().hex}
+    form = urlencode(fields).encode()
+    headers = {"Content-Type": "application/x-www-form-urlencoded"}
+    request(webhook, 401, data=form, headers=headers)
+    request(webhook, 403, data=form, headers={**headers, "X-Twilio-Signature": "invalid"})
+
+    if test_fixtures:
+        request(accounts_api, 401, headers={"Authorization": "Bearer invalid"})
+        request(accounts_api, 401, headers={"Authorization": "Bearer anonymous"})
+        user = {"Authorization": "Bearer fixture-user"}
+        other_user = {"Authorization": "Bearer other-fixture-user"}
+        accounts = json.loads(request(accounts_api, headers=user))
+        assert accounts == {"accounts": [], "providers": {"spotify": True, "playstation": False}}
+        setup = json.loads(request(f"{accounts_api}/spotify/start", headers=user, method="POST"))
+        authorize = urlparse(setup["url"])
+        assert authorize.netloc == "accounts.spotify.com"
+        assert parse_qs(authorize.query)["code_challenge_method"] == ["S256"]
+        setup_api = f"{accounts_api}/spotify/setup/{uuid.UUID(setup['id'])}"
+        assert json.loads(request(setup_api, headers=user))["status"] == "pending"
+        request(setup_api, 404, headers=other_user)
+        request(setup_api, 204, headers=user, method="DELETE")
+        assert json.loads(request(setup_api, headers=user))["status"] == "cancelled"
+        request(f"{accounts_api}/{uuid.uuid4()}/sync", 404, headers=user, method="POST")
+
+        signed = "https://voice.example.test/twilio/voice"
+        signed += "".join(key + value for key, value in sorted(fields.items()))
+        signature = hmac.new(os.environ["TWILIO_AUTH_TOKEN"].encode(), signed.encode(), hashlib.sha1)
+        headers["X-Twilio-Signature"] = base64.b64encode(signature.digest()).decode()
+        sessions = []
+        for _ in range(2):
+            body = xml.fromstring(request(webhook, data=form, headers=headers))
+            stream = body.find("Connect/Stream")
+            assert stream is not None and stream.get("url") == "wss://voice.example.test/twilio/media"
+            session = stream.find("Parameter")
+            assert session is not None and session.get("name") == "session_id"
+            sessions.append(uuid.UUID(session.get("value")))
+        assert sessions[0] == sessions[1]
+
+    print("Core authorization and Bridge webhook smoke checks passed.")
+
+
+class AuthFixture(BaseHTTPRequestHandler):
+    def do_GET(self):
+        auth = self.headers.get("Authorization")
+        if self.path != "/auth/v1/user" or self.headers.get("apikey") != "fixture-anon":
+            self.send_error(404)
+        elif auth not in ("Bearer fixture-user", "Bearer other-fixture-user", "Bearer anonymous"):
+            self.send_error(401)
+        else:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({
+                "id": "9bbb5984-ff1c-4514-9b58-88d75f67596e"
+                if auth == "Bearer other-fixture-user"
+                else "74b24a45-826f-4aee-99dc-af1180835363",
+                "is_anonymous": auth == "Bearer anonymous",
+            }).encode())
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--serve-auth-fixture", action="store_true")
+    parser.add_argument("--test-fixtures", action="store_true")
+    parser.add_argument("--core", default="http://127.0.0.1:8787")
+    parser.add_argument("--bridge", default="http://127.0.0.1:8080")
+    args = parser.parse_args()
+    if args.serve_auth_fixture:
+        HTTPServer(("0.0.0.0", 9000), AuthFixture).serve_forever()
+    else:
+        verify(args.core, args.bridge, args.test_fixtures)

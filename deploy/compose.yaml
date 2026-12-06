@@ -1,0 +1,70 @@
+name: vox
+services:
+  db:
+    image: public.ecr.aws/supabase/postgres:17.12.0.006
+    environment:
+      POSTGRES_PASSWORD: ${VOX_DB_PASSWORD:?}
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U postgres -h 127.0.0.1]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    restart: unless-stopped
+  migrate:
+    image: public.ecr.aws/supabase/postgres:17.12.0.006
+    entrypoint: [/bin/bash, /bundle/migrate.sh]
+    environment:
+      PGHOST: db
+      PGUSER: postgres
+      PGPASSWORD: ${VOX_DB_PASSWORD:?}
+      VOX_RUNTIME_PASSWORD: ${VOX_RUNTIME_PASSWORD:?}
+      VOX_BRIDGE_PASSWORD: ${VOX_BRIDGE_PASSWORD:?}
+    volumes:
+      - .:/bundle:ro
+    depends_on:
+      db:
+        condition: service_healthy
+  core:
+    image: ${VOX_CORE_IMAGE:?}
+    environment:
+      VOX_STORAGE_ADMIN_URL: postgres://postgres:${VOX_DB_PASSWORD:?}@db/postgres
+      VOX_STORAGE_RUNTIME_URL: postgres://vox_runtime:${VOX_RUNTIME_PASSWORD:?}@db/postgres
+      VOX_CONNECTOR_BIND: 0.0.0.0:8787
+      VOX_SUPABASE_URL: ${VOX_SUPABASE_URL:?}
+      VOX_SUPABASE_ANON_KEY: ${VOX_SUPABASE_ANON_KEY:?}
+      VOX_CONNECTOR_KEY: ${VOX_CONNECTOR_KEY:?}
+    env_file: ./core.env
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - 127.0.0.1:${VOX_CORE_PORT:-8787}:8787
+    healthcheck:
+      test: [CMD, curl, --fail, --silent, 'http://127.0.0.1:8787/health/ready']
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+  bridge:
+    image: ${VOX_BRIDGE_IMAGE:?}
+    environment:
+      DATABASE_URL: postgres://vox_voice:${VOX_BRIDGE_PASSWORD:?}@db/postgres
+      VOX_BRIDGE_BIND: 0.0.0.0:8080
+      VOX_BRIDGE_URL: ${VOX_BRIDGE_HOST:?}
+      TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN:?}
+      ASSEMBLY_AI_API_KEY: ${ASSEMBLY_AI_API_KEY:?}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - 127.0.0.1:${VOX_BRIDGE_PORT:-8080}:8080
+    healthcheck:
+      test: [CMD, curl, --fail, --silent, 'http://127.0.0.1:8080/health/ready']
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+volumes:
+  postgres:
