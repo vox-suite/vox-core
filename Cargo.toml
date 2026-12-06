@@ -21,7 +21,7 @@ thiserror = "2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
-vox-connections = { git = "https://github.com/vox-suite/vox-connections.git", rev = "488e480e898c997b683cd768da1d79a2528fc2b9" }
+vox-connections = { git = "https://github.com/vox-suite/vox-connections.git", rev = "9996ecd5b6906f624264a0f725b8c856e289f7f3" }
 
 [dev-dependencies]
 futures-util = "0.3"

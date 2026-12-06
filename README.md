@@ -21,7 +21,7 @@ Apply the Supabase migrations as the database owner. Run `cargo run --locked --b
 
 Set Desktop's `VOX_CONNECTOR_API_URL` to this server, or route `/v1/connector-accounts` and its subpaths to it at Desktop's existing Core origin. Spotify redirects to the connector server. Desktop polls the authenticated setup and account status. Core verifies the Supabase session, resolves the tenant, and isolates each account's sync. Manual sync results and timestamps persist in Postgres.
 
-The credential and pending setup tables remain private to Core. Automatic scheduling and disconnect with data removal are separate steps. Spotify requires deletion of a user's personal data on disconnect before rollout. [Spotify Developer Policy](https://developer.spotify.com/policy)
+The credential and pending setup tables remain private to Core. GitHub schedules its own syncs. Disconnect with data removal is tracked separately. Spotify requires deletion of a user's personal data on disconnect before rollout. [Spotify Developer Policy](https://developer.spotify.com/policy)
 
 ## Calendar, Gmail, and DevRev accounts
 
@@ -36,6 +36,24 @@ DevRev uses a per-user personal access token entered in Desktop and encrypted
 by Core. Vox reads assigned work only and stores its identifier, type, and
 timestamps. The connector does not create or update work. Replace the token
 in Desktop when it expires.
+
+## GitHub, Steam, YouTube, and Strava
+
+- GitHub uses a fine-grained personal access token with read-only Contents and
+  Pull requests permissions. Choose repositories in Desktop. Core backfills the
+  linked user's reachable commits and authored PRs, then polls for changes
+  every two minutes. It stores titles, dates, links, and line counts.
+- Steam uses OpenID and the official Steam Web API. Set
+  `STEAM_CONNECTOR_REDIRECT_URI` to
+  `https://api.callvox.in/v1/connectors/steam/callback` and store
+  `STEAM_WEB_API_KEY` in Vox Secret Manager. The user must share Game details
+  and playtime for sync.
+- YouTube imports Google Takeout's `watch-history.json`. Choose JSON for
+  history when requesting the export.
+- Strava imports the `activities.csv` from the user's Strava account archive.
+
+Core only emits canvas activity after a record changes and the database
+transaction commits. Re-importing unchanged records does not emit a write event.
 
 ## Storage boundary
 
@@ -67,7 +85,8 @@ git push origin HEAD:refs/heads/deploy/oracle
 
 The `Vox Oracle release` workflow builds and verifies the release, retrieves
 runtime credentials from Google Secret Manager, and switches the VM to the
-new bundle after its health checks. A rejected non-fast-forward push needs
+new bundle after its health checks. After any of the new provider accounts
+exist in production, use a Core revision that recognizes them for a rollback. A rejected non-fast-forward push needs
 the deployment branch changes reconciled locally before retrying.
 
 Configure the `oracle` GitHub environment with `VOX_SSH_TARGET` as a variable

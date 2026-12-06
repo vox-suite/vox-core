@@ -69,6 +69,11 @@ def main(destination):
             GOOGLE_CLIENT_SECRET=secret("GOOGLE_CLIENT_SECRET"),
             GOOGLE_CONNECTOR_REDIRECT_URI=redirect,
         )
+    if redirect := os.environ.get("STEAM_CONNECTOR_REDIRECT_URI"):
+        provider.update(
+            STEAM_WEB_API_KEY=secret("STEAM_WEB_API_KEY"),
+            STEAM_CONNECTOR_REDIRECT_URI=redirect,
+        )
     for flag in ("VOX_GMAIL_ENABLED", "VOX_DEVREV_ENABLED"):
         if os.environ.get(flag) == "true":
             provider[flag] = "true"

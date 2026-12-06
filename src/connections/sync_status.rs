@@ -55,6 +55,10 @@ impl ConnectionService {
             "google_calendar": self.google.is_some(),
             "gmail": self.google.is_some() && self.gmail_enabled,
             "devrev": self.devrev.is_some(),
+            "github": self.github.is_some(),
+            "steam": self.steam.is_some(),
+            "youtube": true,
+            "strava": true,
         })
     }
 
@@ -95,6 +99,15 @@ impl ConnectionService {
 
     /// Reserve the account's sync slot before returning, so concurrent requests see the same run.
     pub async fn start_sync(self: &Arc<Self>, tenant: Uuid, instance: Uuid) -> Result<()> {
+        self.start_job(tenant, instance, None).await
+    }
+
+    pub(super) async fn start_job(
+        self: &Arc<Self>,
+        tenant: Uuid,
+        instance: Uuid,
+        import: Option<(super::Provider, String)>,
+    ) -> Result<()> {
         let run = Uuid::new_v4();
         let row = self
             .storage
@@ -130,16 +143,30 @@ impl ConnectionService {
             .publish(tenant, Activity::ConnectorStatus);
         let service = Arc::clone(self);
         tokio::spawn(async move {
-            if let Err(error) = service.finish_sync(tenant, instance, run).await {
+            if let Err(error) = service.finish_sync(tenant, instance, run, import).await {
                 tracing::warn!(%error, "could not save connector sync result");
             }
         });
         Ok(())
     }
 
-    async fn finish_sync(&self, tenant: Uuid, instance: Uuid, run: Uuid) -> Result<()> {
-        let outcome =
-            tokio::time::timeout(Duration::from_secs(460), self.sync(tenant, instance)).await;
+    async fn finish_sync(
+        &self,
+        tenant: Uuid,
+        instance: Uuid,
+        run: Uuid,
+        import: Option<(super::Provider, String)>,
+    ) -> Result<()> {
+        let outcome = tokio::time::timeout(Duration::from_secs(460), async {
+            match import {
+                Some((provider, content)) => {
+                    self.import_records(tenant, instance, provider, &content)
+                        .await
+                }
+                None => self.sync(tenant, instance).await,
+            }
+        })
+        .await;
         let (error, counts) = match outcome {
             Ok(Ok(report)) => (
                 None,
@@ -154,6 +181,9 @@ impl ConnectionService {
             Ok(Err(ConnectionError::Provider(ProviderError::RateLimited(_)))) => {
                 (Some("rate_limited"), None)
             }
+            Ok(Err(ConnectionError::Provider(ProviderError::Authorization))) => {
+                (Some("invalid_input"), None)
+            }
             Ok(Err(ConnectionError::Unavailable)) => (Some("provider_unavailable"), None),
             Ok(Err(_)) => (Some("sync_failed"), None),
             Err(_) => (Some("interrupted"), None),
@@ -165,7 +195,9 @@ impl ConnectionService {
                 "UPDATE vox_connectors.accounts SET sync_run_id = NULL, sync_deadline = NULL,
                  sync_state = CASE WHEN $4::text IS NULL THEN 'succeeded' ELSE 'failed' END,
                  sync_error = $4, sync_counts = COALESCE($5::jsonb, sync_counts),
-                 last_synced_at = CASE WHEN $4::text IS NULL THEN now() ELSE last_synced_at END
+                 last_synced_at = CASE WHEN $4::text IS NULL THEN now() ELSE last_synced_at END,
+                 github_synced_through = CASE WHEN provider = 'github' AND $4::text IS NULL
+                     THEN last_attempt_at - interval '2 minutes' ELSE github_synced_through END
              WHERE tenant_id = $1 AND instance_id = $2 AND sync_run_id = $3",
                 [
                     tenant.into(),

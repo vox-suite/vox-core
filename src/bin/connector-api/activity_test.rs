@@ -44,6 +44,14 @@ async fn activity_socket_routes_committed_writes_only_to_the_owning_tenant() {
             playstation,
             json!({"title_id":"PPSA12345","title":"Game","platform":"PS5","category":"ps5_native_game","image_url":null,"first_played_at":null,"last_played_at":"2026-12-06T12:00:00Z","play_duration_seconds":"1200","play_count":"1"}),
         ),
+        (
+            github::manifest(),
+            json!({"title":"Refine connectors","occurred_at":"2026-12-06T12:00:00Z","kind":"commit","repository":"vox-suite/vox-core","url":"https://github.com/vox-suite/vox-core/commit/abc","additions":"42","deletions":"7","commit_sha":"abc"}),
+        ),
+        (
+            steam::manifest(),
+            json!({"title_id":"440","title":"Team Fortress 2","last_played_at":"2026-12-06T12:00:00Z","play_duration_seconds":"1200","recent_play_duration_seconds":"60"}),
+        ),
     ] {
         storage.provision(&manifest).await.unwrap();
         let resource = manifest.resources[0].name.clone();
@@ -60,7 +68,8 @@ async fn activity_socket_routes_committed_writes_only_to_the_owning_tenant() {
         auth_client: reqwest::Client::new(),
     };
     let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = format!("ws://{}/v1/canvas/activity", server.local_addr().unwrap());
+    let bind = server.local_addr().unwrap();
+    let address = format!("ws://{bind}/v1/canvas/activity");
     tokio::spawn(async { axum::serve(server, app(state)).await.unwrap() });
 
     let Err(tokio_tungstenite::tungstenite::Error::Http(response)) =
@@ -105,10 +114,87 @@ async fn activity_socket_routes_committed_writes_only_to_the_owning_tenant() {
         assert_eq!(message["count"], 1);
         assert!(message.get("tenant").is_none());
     }
+    let client = reqwest::Client::new();
+    let takeout = json!([{
+        "products": ["YouTube"],
+        "title": "Watched Connector Test",
+        "titleUrl": "https://www.youtube.com/watch?v=8gyLR4NfMiI",
+        "time": "2025-01-02T04:30:00Z"
+    }])
+    .to_string();
+    let csv =
+        "Activity ID,Activity Name,Activity Date,Activity Type\n1,Walk,2025-01-02T04:30:00Z,Walk\n";
+    for (provider, contents) in [("youtube", takeout.as_str()), ("strava", csv)] {
+        let endpoint = format!("http://{bind}/v1/connector-accounts/{provider}/import");
+        assert_eq!(
+            client
+                .post(&endpoint)
+                .bearer_auth("writer")
+                .json(&json!({"contents": contents}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::ACCEPTED
+        );
+        let frame = timeout(Duration::from_secs(5), async {
+            loop {
+                let frame = owner.next().await.unwrap().unwrap();
+                let message: serde_json::Value =
+                    serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                if message["type"] == "canvas_activity" {
+                    break message;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(frame["from"], provider);
+        assert_eq!(frame["to"], "database");
+        assert_eq!(frame["count"], 1);
+        let account_route = format!("http://{bind}/v1/connector-accounts");
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let data: serde_json::Value = client
+                    .get(&account_route)
+                    .bearer_auth("writer")
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                let account = data["accounts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|a| a["provider"] == provider)
+                    .unwrap();
+                if account["sync_state"] == "succeeded" {
+                    assert_eq!(account["sync_counts"]["changed"], 1);
+                    break;
+                }
+                assert_ne!(account["sync_state"], "failed");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    // Final status frames may follow the record event and never count as edge pulses.
     assert!(
-        timeout(Duration::from_millis(400), owner.next())
-            .await
-            .is_err()
+        timeout(Duration::from_millis(400), async {
+            loop {
+                let frame = owner.next().await.unwrap().unwrap();
+                let event: serde_json::Value =
+                    serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                if event["type"] == "canvas_activity" {
+                    break;
+                }
+            }
+        })
+        .await
+        .is_err()
     );
     assert!(
         timeout(Duration::from_millis(400), observer.next())

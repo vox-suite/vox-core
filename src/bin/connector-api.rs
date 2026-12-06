@@ -1,4 +1,4 @@
-use std::{env, sync::Arc, time::Duration};
+use std::{collections::HashMap, env, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
@@ -11,7 +11,9 @@ use axum::{
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
-use vox_connections::providers::{ProviderError, devrev, google, playstation, spotify};
+use vox_connections::providers::{
+    ProviderError, devrev, github, google, playstation, spotify, steam,
+};
 use vox_core::{
     StorageHost,
     connections::{ConnectionError, ConnectionService, OAuthLink, Provider},
@@ -25,6 +27,7 @@ mod activity_test;
 
 const CALLBACK: &str = "/v1/connector-accounts/spotify/callback";
 const REGISTERED_SPOTIFY_CALLBACK: &str = "/v1/connectors/spotify/callback";
+const STEAM_CALLBACK: &str = "/v1/connectors/steam/callback";
 const GOOGLE_CALLBACK: &str = "/v1/connectors/google/callback";
 
 #[derive(Clone)]
@@ -166,6 +169,17 @@ async fn oauth_callback(state: AppState, query: Callback, google: bool) -> Respo
         .service
         .oauth_callback(google, &query.state, query.code.as_deref())
         .await;
+    callback_response(provider, result)
+}
+
+async fn steam_callback(
+    State(state): State<AppState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    callback_response("Steam", state.service.steam_callback(query).await)
+}
+
+fn callback_response(provider: &str, result: vox_core::connections::Result<()>) -> Response {
     let (status, heading) = if result.is_ok() {
         (StatusCode::OK, format!("{provider} connected"))
     } else {
@@ -241,6 +255,60 @@ async fn devrev_link(
     Ok(Json(state.service.link_devrev(tenant, &input.pat).await?))
 }
 
+async fn github_link(
+    State(state): State<AppState>,
+    Tenant(tenant): Tenant,
+    Json(input): Json<DevRevLink>,
+) -> Result<Json<vox_core::connections::ConnectedAccount>, ApiError> {
+    Ok(Json(state.service.link_github(tenant, &input.pat).await?))
+}
+
+#[derive(Deserialize)]
+struct RepositorySelection {
+    selected: Vec<String>,
+}
+
+async fn github_repositories(
+    State(state): State<AppState>,
+    Tenant(tenant): Tenant,
+    Path(instance): Path<Uuid>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(
+        state.service.github_repositories(tenant, instance).await?,
+    ))
+}
+
+async fn set_github_repositories(
+    State(state): State<AppState>,
+    Tenant(tenant): Tenant,
+    Path(instance): Path<Uuid>,
+    Json(input): Json<RepositorySelection>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .service
+        .set_github_repositories(tenant, instance, input.selected)
+        .await?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+#[derive(Deserialize)]
+struct ImportFile {
+    contents: String,
+}
+
+async fn import_file(
+    State(state): State<AppState>,
+    Tenant(tenant): Tenant,
+    Path(provider): Path<Provider>,
+    Json(input): Json<ImportFile>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .service
+        .start_import(tenant, provider, input.contents)
+        .await?;
+    Ok(StatusCode::ACCEPTED)
+}
+
 async fn sync(
     State(state): State<AppState>,
     Tenant(tenant): Tenant,
@@ -267,6 +335,12 @@ fn app(state: AppState) -> Router {
         .route(CALLBACK, get(spotify_callback))
         .route(REGISTERED_SPOTIFY_CALLBACK, get(spotify_callback))
         .route(GOOGLE_CALLBACK, get(google_callback))
+        .route(STEAM_CALLBACK, get(steam_callback))
+        .route("/v1/connector-accounts/github/link", post(github_link))
+        .route(
+            "/v1/connector-accounts/{instance}/github-repositories",
+            get(github_repositories).post(set_github_repositories),
+        )
         .route("/v1/connector-accounts/devrev/link", post(devrev_link))
         .route(
             "/v1/connector-accounts/{provider}/setup/{setup}",
@@ -278,6 +352,10 @@ fn app(state: AppState) -> Router {
         )
         .route("/v1/connector-accounts/{instance}/sync", post(sync))
         .layer(DefaultBodyLimit::max(12 * 1024))
+        .route(
+            "/v1/connector-accounts/{provider}/import",
+            post(import_file).layer(DefaultBodyLimit::max(48 * 1024 * 1024)),
+        )
         .layer(middleware::map_response(no_store))
         .with_state(state)
 }
@@ -360,11 +438,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    let steam = if let Ok(callback) = env::var("STEAM_CONNECTOR_REDIRECT_URI") {
+        let url = url::Url::parse(&callback)?;
+        if url.scheme() != "https"
+            || !url.has_host()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.path() != STEAM_CALLBACK
+            || url.fragment().is_some()
+            || url.query().is_some()
+        {
+            return Err(
+                "STEAM_CONNECTOR_REDIRECT_URI must be the HTTPS Steam connector callback".into(),
+            );
+        }
+        Some((steam::Client::new(&required("STEAM_WEB_API_KEY")?)?, url))
+    } else {
+        None
+    };
     let storage = StorageHost::connect(&admin, &runtime).await?;
     let service = Arc::new(
         ConnectionService::new(storage, &key, spotify, playstation)?
-            .with_more_providers(google, gmail, devrev),
+            .with_more_providers(google, gmail, devrev)
+            .with_activity_providers(github::Client::new()?, steam),
     );
+    tokio::spawn(Arc::clone(&service).poll_github());
     let state = AppState {
         service,
         auth_user_url,

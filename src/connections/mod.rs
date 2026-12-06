@@ -1,4 +1,5 @@
 mod credentials;
+mod daily;
 mod oauth_link;
 mod sync_status;
 
@@ -11,7 +12,8 @@ use uuid::Uuid;
 use vox_connections::{
     StorageError,
     providers::{
-        LinkedAccount, ProviderError, SyncReport, Tokens, devrev, google, playstation, spotify,
+        LinkedAccount, ProviderError, SyncReport, Tokens, devrev, github, google, playstation,
+        spotify, steam, strava, youtube,
     },
 };
 
@@ -48,6 +50,10 @@ pub enum Provider {
     Gmail,
     #[serde(rename = "devrev")]
     DevRev,
+    Github,
+    Steam,
+    Youtube,
+    Strava,
 }
 
 impl Provider {
@@ -58,6 +64,10 @@ impl Provider {
             Self::GoogleCalendar => "google_calendar",
             Self::Gmail => "gmail",
             Self::DevRev => devrev::MODULE,
+            Self::Github => github::MODULE,
+            Self::Steam => steam::MODULE,
+            Self::Youtube => youtube::MODULE,
+            Self::Strava => strava::MODULE,
         }
     }
 
@@ -68,6 +78,10 @@ impl Provider {
             Self::GoogleCalendar => google::Kind::Calendar.resource(),
             Self::Gmail => google::Kind::Gmail.resource(),
             Self::DevRev => devrev::WORK,
+            Self::Github => github::ACTIVITY,
+            Self::Steam => steam::GAMES,
+            Self::Youtube => youtube::WATCH_HISTORY,
+            Self::Strava => strava::ACTIVITIES,
         }
     }
 
@@ -86,6 +100,10 @@ impl Provider {
             "google_calendar" => Ok(Self::GoogleCalendar),
             "gmail" => Ok(Self::Gmail),
             devrev::MODULE => Ok(Self::DevRev),
+            github::MODULE => Ok(Self::Github),
+            steam::MODULE => Ok(Self::Steam),
+            youtube::MODULE => Ok(Self::Youtube),
+            strava::MODULE => Ok(Self::Strava),
             _ => Err(StorageError::Backend.into()),
         }
     }
@@ -152,6 +170,8 @@ pub struct ConnectionService {
     google: Option<(google::Client, url::Url)>,
     gmail_enabled: bool,
     devrev: Option<devrev::Client>,
+    github: Option<github::Client>,
+    steam: Option<(steam::Client, url::Url)>,
 }
 
 impl ConnectionService {
@@ -183,6 +203,8 @@ impl ConnectionService {
             google: None,
             gmail_enabled: false,
             devrev: None,
+            github: None,
+            steam: None,
         })
     }
 
@@ -271,6 +293,25 @@ impl ConnectionService {
                     .sync(&storage, &account.account_id, &credentials.access_token)
                     .await?
             }
+            Provider::Github => {
+                let (selected, since, mut heads) = self.github_selection(tenant, instance).await?;
+                let report = self
+                    .github()?
+                    .sync(
+                        &storage,
+                        &account.account_id,
+                        &credentials.access_token,
+                        &selected,
+                        since,
+                        &mut heads,
+                    )
+                    .await?;
+                self.save_github_heads(tenant, instance, selected, heads)
+                    .await?;
+                report
+            }
+            Provider::Steam => self.steam()?.0.sync(&storage, &account.account_id).await?,
+            Provider::Youtube | Provider::Strava => return Err(ProviderError::Authorization.into()),
         };
         Ok(report)
     }
@@ -298,6 +339,10 @@ impl ConnectionService {
             Provider::PlayStation => playstation::manifest(),
             Provider::GoogleCalendar | Provider::Gmail => provider.google_kind()?.manifest(),
             Provider::DevRev => devrev::manifest(),
+            Provider::Github => github::manifest(),
+            Provider::Steam => steam::manifest(),
+            Provider::Youtube => youtube::manifest(),
+            Provider::Strava => strava::manifest(),
         };
         self.storage.provision(&manifest).await?;
 
@@ -389,8 +434,10 @@ impl ConnectionService {
         let mut credentials: Credentials =
             self.cipher.open(&context, column(&row, "credentials")?)?;
         let now = Utc::now();
-        if account.provider != Provider::DevRev
-            && (force || credentials.access_expires_at <= now + TimeDelta::seconds(60))
+        if matches!(
+            account.provider,
+            Provider::Spotify | Provider::PlayStation | Provider::GoogleCalendar | Provider::Gmail
+        ) && (force || credentials.access_expires_at <= now + TimeDelta::seconds(60))
         {
             if credentials
                 .refresh_expires_at
@@ -411,7 +458,7 @@ impl ConnectionService {
                         .refresh(account.provider.google_kind()?, &credentials.refresh_token)
                         .await?
                 }
-                Provider::DevRev => return Err(ProviderError::ReconnectRequired.into()),
+                _ => return Err(ProviderError::ReconnectRequired.into()),
             };
             credentials = Credentials::from_tokens(refreshed)?;
             let ciphertext = self.cipher.seal(&context, &credentials)?;

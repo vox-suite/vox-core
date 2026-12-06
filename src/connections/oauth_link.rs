@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use sea_orm::{ConnectionTrait, TransactionTrait};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -27,6 +30,14 @@ impl ConnectionService {
                 let (url, authorization) =
                     client.authorize(provider.google_kind()?, redirect, state.clone())?;
                 (url, state, self.cipher.seal(&context, &authorization)?)
+            }
+            Provider::Steam => {
+                let (client, callback) = self.steam()?;
+                let state = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+                let mut return_to = callback.clone();
+                return_to.query_pairs_mut().append_pair("state", &state);
+                let url = client.authorization_url(&return_to)?;
+                (url, state, self.cipher.seal(&context, &return_to.as_str())?)
             }
             _ => return Err(ConnectionError::Unavailable),
         };
@@ -108,6 +119,49 @@ impl ConnectionService {
             )).await.map_err(backend)?;
         }
         result
+    }
+
+    pub async fn steam_callback(self: &Arc<Self>, query: HashMap<String, String>) -> Result<()> {
+        let (client, _) = self.steam()?;
+        let state = query
+            .get("state")
+            .filter(|value| value.len() == 64)
+            .ok_or(ConnectionError::SetupExpired)?;
+        let row = self.storage.admin.query_one(stmt(
+            "UPDATE vox_connectors.spotify_links SET status = 'exchanging'
+             WHERE state_hash = $1 AND status = 'pending' AND expires_at > now() AND provider = 'steam'
+             RETURNING id, tenant_id, authorization_ciphertext",
+            [state_hash(state).into()],
+        )).await.map_err(backend)?.ok_or(ConnectionError::SetupExpired)?;
+        let tenant = column(&row, "tenant_id")?;
+        let setup = column(&row, "id")?;
+        let result = async {
+            let return_to: String = self.cipher.open(
+                &setup_context(tenant, setup),
+                column(&row, "authorization_ciphertext")?,
+            )?;
+            let return_to = url::Url::parse(&return_to).map_err(|_| ProviderError::Response)?;
+            let linked = client.link(&return_to, &query).await?;
+            self.save_account(tenant, Provider::Steam, linked, Some(setup))
+                .await
+        }
+        .await;
+        match result {
+            Ok(account) => {
+                if let Err(error) = self.start_sync(tenant, account.instance_id).await {
+                    tracing::debug!(%error, "Steam sync was not queued");
+                }
+                Ok(())
+            }
+            Err(error) => {
+                self.storage.admin.execute(stmt(
+                    "UPDATE vox_connectors.spotify_links SET status = 'failed', authorization_ciphertext = NULL
+                     WHERE tenant_id = $1 AND id = $2 AND status = 'exchanging'",
+                    [tenant.into(), setup.into()],
+                )).await.map_err(backend)?;
+                Err(error)
+            }
+        }
     }
 
     pub async fn oauth_link_status(
