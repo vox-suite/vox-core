@@ -40,26 +40,29 @@ bundle. CI uses a local Auth fixture and signs a synthetic Twilio webhook.
 The storage test checks CRUD, a retried write, and tenant isolation.
 
 An OCI Always Free A1 VM with 2 OCPUs and 12 GB RAM can run the stack. Use an
-ARM64 Ubuntu host with Docker Compose v2 and Python 3. The Compose deployment
-owns a fresh Supabase Postgres volume. Keep database backups and the original
-credential encryption key independently of the VM.
+ARM64 Ubuntu host with Docker Compose v2.20 or newer and Python 3. The release
+uses the linked `vox-core` Supabase project with the session pooler. Bridge and
+Core verify the pooler with the included [Supabase CA](https://supabase.com/docs/guides/platform/ssl-enforcement).
 
 Configure the `oracle` GitHub environment with `VOX_SSH_TARGET` as a variable
 and `VOX_SSH_KEY` and `VOX_SSH_KNOWN_HOSTS` as secrets. Verify the host key
-before pinning it. On the VM, create `~/vox/stack.env` from
-[the example](deploy/stack.env.example) and create `~/vox/core.env` for optional
-provider settings. Keep both files readable only by the deployment user.
-Keep the deployment passwords stable between releases.
+before pinning it. Supply the public settings in
+[the example](deploy/stack.env.example) as GitHub environment variables.
+Set `GCP_WORKLOAD_IDENTITY_PROVIDER` and `GCP_SERVICE_ACCOUNT` for the release
+workflow. Grant that identity access to the named Secret Manager entries
+used by [the deployment script](deploy/gcloud-env.py).
 
-The workflow's **Deploy** option sends a verified bundle to the VM. The
-deployment serializes releases, applies versioned migrations, and checks
-both services before switching the current bundle. It can restart the
-previous release after a failed health check. Keep schema changes compatible
-with that previous release.
+The workflow reads secrets from `vox-agent-507800` after the verification job.
+It sends the verified bundle and separate private environment files over SSH.
+The deployment serializes releases, applies versioned migrations, and checks
+both services before switching the current bundle. Keep database backups and
+the stable `VOX_ORACLE_DATABASE_SECRETS` key independently of the VM. Keep
+schema changes compatible with the previous release for rollback.
 
 Core and Bridge bind published ports to loopback. For public ingress, terminate
 HTTPS on the VM and proxy the Core host to port 8787 and the Bridge host to port
-8080. Point `VOX_CONNECTOR_API_URL` at Core's HTTPS origin and set the Twilio
+8080. Build Desktop with `VOX_AUTH_MODE=supabase` and
+`VOX_CONNECTOR_API_URL` set to Core's HTTPS origin. Set the Twilio
 voice webhook to the Bridge origin plus `/twilio/voice`. The Bridge proxy must
 forward WebSocket upgrades on `/twilio/media`. Keep Postgres off the public
 network. Provider callbacks need their registered HTTPS URLs before enabling

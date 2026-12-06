@@ -1,9 +1,10 @@
 name: vox
 services:
   db:
+    profiles: [local-db]
     image: public.ecr.aws/supabase/postgres:17.12.0.006
     environment:
-      POSTGRES_PASSWORD: ${VOX_DB_PASSWORD:?}
+      POSTGRES_PASSWORD: ${VOX_DB_PASSWORD:-}
     volumes:
       - postgres:/var/lib/postgresql/data
     healthcheck:
@@ -18,7 +19,8 @@ services:
     environment:
       PGHOST: db
       PGUSER: postgres
-      PGPASSWORD: ${VOX_DB_PASSWORD:?}
+      PGPASSWORD: ${VOX_DB_PASSWORD:-}
+      VOX_DATABASE_URL: ${VOX_STORAGE_ADMIN_URL:-}
       VOX_RUNTIME_PASSWORD: ${VOX_RUNTIME_PASSWORD:?}
       VOX_BRIDGE_PASSWORD: ${VOX_BRIDGE_PASSWORD:?}
     volumes:
@@ -26,16 +28,19 @@ services:
     depends_on:
       db:
         condition: service_healthy
+        required: false
   core:
     image: ${VOX_CORE_IMAGE:?}
     environment:
-      VOX_STORAGE_ADMIN_URL: postgres://postgres:${VOX_DB_PASSWORD:?}@db/postgres
-      VOX_STORAGE_RUNTIME_URL: postgres://vox_runtime:${VOX_RUNTIME_PASSWORD:?}@db/postgres
+      VOX_STORAGE_ADMIN_URL: ${VOX_STORAGE_ADMIN_URL:-postgres://postgres:${VOX_DB_PASSWORD:-}@db/postgres}
+      VOX_STORAGE_RUNTIME_URL: ${VOX_STORAGE_RUNTIME_URL:-postgres://vox_runtime:${VOX_RUNTIME_PASSWORD:?}@db/postgres}
       VOX_CONNECTOR_BIND: 0.0.0.0:8787
       VOX_SUPABASE_URL: ${VOX_SUPABASE_URL:?}
       VOX_SUPABASE_ANON_KEY: ${VOX_SUPABASE_ANON_KEY:?}
       VOX_CONNECTOR_KEY: ${VOX_CONNECTOR_KEY:?}
     env_file: ./core.env
+    volumes:
+      - ./supabase-ca.crt:/bundle/supabase-ca.crt:ro
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -50,11 +55,14 @@ services:
   bridge:
     image: ${VOX_BRIDGE_IMAGE:?}
     environment:
-      DATABASE_URL: postgres://vox_voice:${VOX_BRIDGE_PASSWORD:?}@db/postgres
+      DATABASE_URL: ${VOX_BRIDGE_DATABASE_URL:-postgres://vox_voice:${VOX_BRIDGE_PASSWORD:?}@db/postgres}
+      VOX_POSTGRES_CA_FILE: ${VOX_POSTGRES_CA_FILE:-}
       VOX_BRIDGE_BIND: 0.0.0.0:8080
       VOX_BRIDGE_URL: ${VOX_BRIDGE_HOST:?}
       TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN:?}
       ASSEMBLY_AI_API_KEY: ${ASSEMBLY_AI_API_KEY:?}
+    volumes:
+      - ./supabase-ca.crt:/bundle/supabase-ca.crt:ro
     depends_on:
       migrate:
         condition: service_completed_successfully

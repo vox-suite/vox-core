@@ -40,7 +40,14 @@ SELECT 'CREATE ROLE vox_voice LOGIN' WHERE NOT EXISTS (SELECT FROM pg_roles WHER
 ALTER ROLE vox_runtime PASSWORD :'runtime_password';
 ALTER ROLE vox_voice PASSWORD :'bridge_password';
 GRANT vox_storage_runtime TO vox_runtime;
+ALTER TABLE public.voice_sessions ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.voice_sessions FROM PUBLIC, anon, authenticated;
 GRANT SELECT, INSERT, UPDATE ON public.voice_sessions TO vox_voice;
+SELECT 'CREATE POLICY vox_voice_service ON public.voice_sessions TO vox_voice USING (true) WITH CHECK (true)'
+WHERE NOT EXISTS (
+    SELECT FROM pg_policies WHERE schemaname = 'public' AND tablename = 'voice_sessions'
+        AND policyname = 'vox_voice_service'
+) \gexec
 COMMIT;
 SQL
-} | psql -X -v ON_ERROR_STOP=1
+} | psql -X -v ON_ERROR_STOP=1 ${VOX_DATABASE_URL:+--dbname="${VOX_DATABASE_URL}"}

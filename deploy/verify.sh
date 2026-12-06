@@ -34,7 +34,7 @@ services:
       - ./smoke.py:/smoke.py:ro
 CONFIG
 compose() {
-  docker compose --project-name "$project" --env-file "$fixture/stack.env" \
+  docker compose --project-name "$project" --profile local-db --env-file "$fixture/stack.env" \
     --env-file "$bundle/images.env" -f "$bundle/compose.yaml" -f "$fixture/compose.yaml" "$@"
 }
 trap 'compose down -v >/dev/null' EXIT

@@ -9,14 +9,13 @@ root=$(cd "$root" && pwd)
 exec 9>"$root/release.lock"
 flock 9
 
-test -s "$root/stack.env" && test -f "$root/core.env"
+test -s "$bundle/stack.env" && test -f "$bundle/core.env"
 previous=$(readlink "$root/current" || true)
-ln -sfn "$root/core.env" "$bundle/core.env"
 
 compose() {
   local release=$1
   shift
-  docker compose --project-name vox --env-file "$root/stack.env" \
+  docker compose --project-name vox --env-file "$release/stack.env" \
     --env-file "$release/images.env" -f "$release/compose.yaml" "$@"
 }
 

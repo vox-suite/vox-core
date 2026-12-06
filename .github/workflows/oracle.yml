@@ -26,7 +26,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: vox-suite/vox-bridge
-          ref: 8ec8193f7bbe32b330b5edd560ed76d1b4720628
+          ref: 46c7c8fcd42885481675e59a63f06d15f02fa6e4
           path: bridge
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -49,10 +49,12 @@ jobs:
             release/images.tar.gz
             release/images.env
             release/compose.yaml
+            release/gcloud-env.py
             release/migrate.sh
             release/migrations/*.sql
             release/release.sh
             release/smoke.py
+            release/supabase-ca.crt
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
@@ -61,6 +63,9 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.deploy
     needs: verify
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
     environment: oracle
     concurrency:
       group: vox-oracle
@@ -71,6 +76,20 @@ jobs:
         with:
           name: vox-arm64
           path: release
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@v3
+      - name: Read deployment configuration from Secret Manager
+        env:
+          VOX_SUPABASE_URL: ${{ vars.VOX_SUPABASE_URL }}
+          VOX_SUPABASE_ANON_KEY: ${{ vars.VOX_SUPABASE_ANON_KEY }}
+          VOX_BRIDGE_HOST: ${{ vars.VOX_BRIDGE_HOST }}
+          SPOTIFY_REDIRECT_URI: ${{ vars.SPOTIFY_REDIRECT_URI }}
+          PSN_REDIRECT_URI: ${{ vars.PSN_REDIRECT_URI }}
+        run: python3 release/gcloud-env.py release
       - name: Install the verified release over SSH
         env:
           VOX_SSH_TARGET: ${{ vars.VOX_SSH_TARGET }}
@@ -87,7 +106,7 @@ jobs:
           release="vox/releases/$GITHUB_SHA-$GITHUB_RUN_ATTEMPT"
           args=(-o BatchMode=yes -o StrictHostKeyChecking=yes -i ~/.ssh/vox)
           # shellcheck disable=SC2029
-          ssh "${args[@]}" "$VOX_SSH_TARGET" "mkdir -p '$release'"
-          scp "${args[@]}" -r release/. "$VOX_SSH_TARGET:$release/"
+          ssh "${args[@]}" "$VOX_SSH_TARGET" "umask 077; mkdir -p '$release'"
+          scp "${args[@]}" -pr release/. "$VOX_SSH_TARGET:$release/"
           # shellcheck disable=SC2029
           ssh "${args[@]}" "$VOX_SSH_TARGET" "bash '$release/release.sh'"
