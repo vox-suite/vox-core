@@ -1,4 +1,8 @@
 mod credentials;
+mod spotify_link;
+mod sync_status;
+
+pub use sync_status::AccountStatus;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use sea_orm::{ConnectionTrait, QueryResult, TransactionTrait};
@@ -20,6 +24,8 @@ pub enum ConnectionError {
     SetupExpired,
     #[error("connector account was not found")]
     NotFound,
+    #[error("a sync is already running for this account")]
+    SyncRunning,
     #[error("connector credentials could not be encrypted or decrypted")]
     Credentials,
     #[error(transparent)]
@@ -34,6 +40,7 @@ pub type Result<T> = std::result::Result<T, ConnectionError>;
 #[serde(rename_all = "snake_case")]
 pub enum Provider {
     Spotify,
+    #[serde(rename = "playstation")]
     PlayStation,
 }
 
@@ -136,58 +143,9 @@ impl ConnectionService {
         })
     }
 
-    pub async fn begin_spotify_link(&self, tenant: Uuid) -> Result<SpotifyLink> {
-        let auth = self.spotify()?.authorize()?;
-        let id = Uuid::new_v4();
-        let ciphertext = self.cipher.seal(&setup_context(tenant, id), &auth)?;
-        let tx = self.storage.admin.begin().await.map_err(backend)?;
-        tx.execute(stmt(
-            "DELETE FROM vox_connectors.spotify_links WHERE tenant_id = $1 AND expires_at <= now()",
-            [tenant.into()],
-        ))
-        .await
-        .map_err(backend)?;
-        tx.execute(stmt(
-            "INSERT INTO vox_connectors.spotify_links (id, tenant_id, authorization_ciphertext) VALUES ($1, $2, $3)",
-            [id.into(), tenant.into(), ciphertext.into()],
-        )).await.map_err(backend)?;
-        tx.commit().await.map_err(backend)?;
-        Ok(SpotifyLink {
-            id,
-            url: auth.url().to_owned(),
-        })
-    }
-
-    pub async fn complete_spotify_link(
-        &self,
-        tenant: Uuid,
-        setup: Uuid,
-        state: &str,
-        code: &str,
-    ) -> Result<ConnectedAccount> {
-        let spotify = self.spotify()?;
-        let row = self
-            .storage
-            .admin
-            .query_one(stmt(
-                "DELETE FROM vox_connectors.spotify_links
-             WHERE id = $1 AND tenant_id = $2 AND expires_at > now() RETURNING authorization_ciphertext",
-                [setup.into(), tenant.into()],
-            ))
-            .await
-            .map_err(backend)?
-            .ok_or(ConnectionError::SetupExpired)?;
-        let auth = self.cipher.open(
-            &setup_context(tenant, setup),
-            column(&row, "authorization_ciphertext")?,
-        )?;
-        let linked = spotify.link(auth, state, code).await?;
-        self.save_account(tenant, Provider::Spotify, linked).await
-    }
-
     pub async fn link_playstation(&self, tenant: Uuid, npsso: &str) -> Result<ConnectedAccount> {
         let linked = self.playstation()?.link(npsso).await?;
-        self.save_account(tenant, Provider::PlayStation, linked)
+        self.save_account(tenant, Provider::PlayStation, linked, None)
             .await
     }
 
@@ -240,6 +198,7 @@ impl ConnectionService {
         tenant: Uuid,
         provider: Provider,
         linked: LinkedAccount,
+        spotify_setup: Option<Uuid>,
     ) -> Result<ConnectedAccount> {
         let credentials = Credentials::from_tokens(linked.tokens)?;
         let manifest = match provider {
@@ -287,15 +246,26 @@ impl ConnectionService {
             .seal(&account_context(tenant, instance, provider), &credentials)?;
         let display_name = linked.account.display_name;
         tx.execute(stmt(
-            "INSERT INTO vox_connectors.accounts (instance_id, tenant_id, provider, account_id, display_name, credentials)
+            "INSERT INTO vox_connectors.accounts AS current_account (instance_id, tenant_id, provider, account_id, display_name, credentials)
              VALUES ($1, $2, $3, $4, $5, $6)
              ON CONFLICT (tenant_id, provider, account_id) DO UPDATE
-             SET instance_id = EXCLUDED.instance_id, display_name = EXCLUDED.display_name, credentials = EXCLUDED.credentials",
+             SET instance_id = EXCLUDED.instance_id, display_name = EXCLUDED.display_name, credentials = EXCLUDED.credentials,
+                 sync_state = CASE WHEN current_account.sync_error = 'reconnect_required'
+                     THEN CASE WHEN current_account.last_synced_at IS NULL THEN 'never' ELSE 'succeeded' END
+                     ELSE current_account.sync_state END,
+                 sync_error = NULLIF(current_account.sync_error, 'reconnect_required')",
             [
                 instance.into(), tenant.into(), provider.module().into(), account_id.clone().into(),
                 display_name.clone().into(), ciphertext.into(),
             ],
         )).await.map_err(backend)?;
+        if let Some(setup) = spotify_setup {
+            tx.execute(stmt(
+                "UPDATE vox_connectors.spotify_links SET status = 'authorized', authorization_ciphertext = NULL
+                 WHERE tenant_id = $1 AND id = $2 AND status = 'exchanging'",
+                [tenant.into(), setup.into()],
+            )).await.map_err(backend)?;
+        }
         tx.commit().await.map_err(backend)?;
         Ok(ConnectedAccount {
             instance_id: instance,
@@ -350,10 +320,6 @@ impl ConnectionService {
         tx.commit().await.map_err(backend)?;
         Ok((account, credentials))
     }
-}
-
-fn setup_context(tenant: Uuid, id: Uuid) -> String {
-    format!("vox-connectors/spotify-link/v1/{tenant}/{id}")
 }
 
 fn account_context(tenant: Uuid, instance: Uuid, provider: Provider) -> String {

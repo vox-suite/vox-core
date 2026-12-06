@@ -1,0 +1,154 @@
+use std::{sync::Arc, time::Duration};
+
+use chrono::{DateTime, Utc};
+use sea_orm::ConnectionTrait;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+use vox_connections::providers::{ProviderError, SyncReport};
+
+use super::{ConnectedAccount, ConnectionError, ConnectionService, Result};
+use crate::{backend, column, stmt};
+
+#[derive(Debug, Serialize)]
+pub struct AccountStatus {
+    #[serde(flatten)]
+    pub account: ConnectedAccount,
+    pub sync_state: String,
+    pub sync_error: Option<String>,
+    pub last_attempt_at: Option<DateTime<Utc>>,
+    pub last_synced_at: Option<DateTime<Utc>>,
+    pub sync_counts: Option<SyncCounts>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SyncCounts {
+    fetched: usize,
+    changed: usize,
+    skipped: usize,
+}
+
+impl From<SyncReport> for SyncCounts {
+    fn from(report: SyncReport) -> Self {
+        Self {
+            fetched: report.fetched,
+            changed: report.changed,
+            skipped: report.skipped,
+        }
+    }
+}
+
+impl ConnectionService {
+    pub fn provider_availability(&self) -> (bool, bool) {
+        (self.spotify.is_some(), self.playstation.is_some())
+    }
+
+    pub async fn account_statuses(&self, tenant: Uuid) -> Result<Vec<AccountStatus>> {
+        let rows = self.storage.admin.query_all(stmt(
+            "SELECT a.instance_id, a.provider, a.account_id, a.display_name, a.sync_counts, a.last_attempt_at, a.last_synced_at,
+             CASE WHEN a.sync_state = 'running' AND a.sync_deadline <= now() THEN 'failed' ELSE a.sync_state END AS sync_state,
+             CASE WHEN a.sync_state = 'running' AND a.sync_deadline <= now() THEN 'interrupted' ELSE a.sync_error END AS sync_error
+             FROM vox_connectors.accounts a JOIN vox_storage.bindings b USING (tenant_id, instance_id)
+             WHERE a.tenant_id = $1 AND b.active ORDER BY a.provider, a.account_id",
+            [tenant.into()],
+        )).await.map_err(backend)?;
+        rows.iter()
+            .map(|row| {
+                let counts: Option<serde_json::Value> = column(row, "sync_counts")?;
+                Ok(AccountStatus {
+                    account: ConnectedAccount::from_row(row)?,
+                    sync_state: column(row, "sync_state")?,
+                    sync_error: column(row, "sync_error")?,
+                    last_attempt_at: column(row, "last_attempt_at")?,
+                    last_synced_at: column(row, "last_synced_at")?,
+                    sync_counts: counts
+                        .map(serde_json::from_value)
+                        .transpose()
+                        .map_err(|_| vox_connections::StorageError::Backend)?,
+                })
+            })
+            .collect()
+    }
+
+    /// Reserve the account's sync slot before returning, so concurrent requests see the same run.
+    pub async fn start_sync(self: &Arc<Self>, tenant: Uuid, instance: Uuid) -> Result<()> {
+        let run = Uuid::new_v4();
+        let row = self
+            .storage
+            .admin
+            .query_one(stmt(
+                "WITH active_account AS (
+               SELECT a.instance_id FROM vox_connectors.accounts a
+               JOIN vox_storage.bindings b USING (tenant_id, instance_id)
+               WHERE a.tenant_id = $1 AND a.instance_id = $2 AND b.active
+             ), claimed AS (
+               UPDATE vox_connectors.accounts SET sync_run_id = $3,
+                 sync_deadline = now() + interval '8 minutes', sync_state = 'running',
+                 last_attempt_at = now(), sync_error = NULL
+               WHERE instance_id IN (SELECT instance_id FROM active_account)
+                 AND (sync_state <> 'running' OR sync_deadline <= now())
+               RETURNING instance_id
+             )
+             SELECT EXISTS(SELECT FROM active_account) AS linked,
+                    EXISTS(SELECT FROM claimed) AS claimed",
+                [tenant.into(), instance.into(), run.into()],
+            ))
+            .await
+            .map_err(backend)?
+            .ok_or(vox_connections::StorageError::Backend)?;
+        if !column::<bool>(&row, "linked")? {
+            return Err(ConnectionError::NotFound);
+        }
+        if !column::<bool>(&row, "claimed")? {
+            return Err(ConnectionError::SyncRunning);
+        }
+        let service = Arc::clone(self);
+        tokio::spawn(async move {
+            if let Err(error) = service.finish_sync(tenant, instance, run).await {
+                tracing::warn!(%error, "could not save connector sync result");
+            }
+        });
+        Ok(())
+    }
+
+    async fn finish_sync(&self, tenant: Uuid, instance: Uuid, run: Uuid) -> Result<()> {
+        let outcome =
+            tokio::time::timeout(Duration::from_secs(460), self.sync(tenant, instance)).await;
+        let (error, counts) = match outcome {
+            Ok(Ok(report)) => (
+                None,
+                Some(
+                    serde_json::to_value(SyncCounts::from(report))
+                        .map_err(|_| vox_connections::StorageError::Backend)?,
+                ),
+            ),
+            Ok(Err(ConnectionError::Provider(
+                ProviderError::ReconnectRequired | ProviderError::AccountMismatch,
+            ))) => (Some("reconnect_required"), None),
+            Ok(Err(ConnectionError::Provider(ProviderError::RateLimited(_)))) => {
+                (Some("rate_limited"), None)
+            }
+            Ok(Err(ConnectionError::Unavailable)) => (Some("provider_unavailable"), None),
+            Ok(Err(_)) => (Some("sync_failed"), None),
+            Err(_) => (Some("interrupted"), None),
+        };
+        self.storage
+            .admin
+            .execute(stmt(
+                "UPDATE vox_connectors.accounts SET sync_run_id = NULL, sync_deadline = NULL,
+                 sync_state = CASE WHEN $4::text IS NULL THEN 'succeeded' ELSE 'failed' END,
+                 sync_error = $4, sync_counts = COALESCE($5::jsonb, sync_counts),
+                 last_synced_at = CASE WHEN $4::text IS NULL THEN now() ELSE last_synced_at END
+             WHERE tenant_id = $1 AND instance_id = $2 AND sync_run_id = $3",
+                [
+                    tenant.into(),
+                    instance.into(),
+                    run.into(),
+                    error.map(str::to_owned).into(),
+                    counts.into(),
+                ],
+            ))
+            .await
+            .map_err(backend)?;
+        Ok(())
+    }
+}

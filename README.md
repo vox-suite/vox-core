@@ -8,13 +8,20 @@ Run `cargo check --locked`. Cargo fetches Vox Connections from GitHub. See the [
 
 ## Spotify and PlayStation accounts
 
-Apply both Supabase migrations as the database owner. Construct `connections::ConnectionService` with a `StorageHost`, a secret 32-byte credential encryption key, and the configured provider clients. Keep the key in the backend secret store and reuse it across restarts. Pass the tenant ID established by host authentication to every call.
+Apply the Supabase migrations as the database owner. Run `cargo run --locked --bin connector-api` with the configuration below.
 
-- Spotify uses `begin_spotify_link` to create a ten-minute setup and return the provider URL. Preserve the setup ID in the initiating session and pass it with the callback state and code to `complete_spotify_link`.
-- PlayStation uses `link_playstation` with the user's NPSSO token and a Sony client configured with its authorized redirect URI.
-- Both link calls return an instance ID. `list_accounts` returns account metadata. `refresh` rotates the stored credentials on demand. `sync` refreshes expiring credentials, commits any rotation, then writes to the instance's scoped resource.
+| Environment | Value |
+| --- | --- |
+| `VOX_STORAGE_ADMIN_URL`, `VOX_STORAGE_RUNTIME_URL` | Owner and restricted runtime Postgres connections |
+| `VOX_CONNECTOR_KEY` | A stable random 32-byte key encoded as 64 hex characters |
+| `VOX_SUPABASE_URL`, `VOX_SUPABASE_ANON_KEY` | The Supabase Auth project used by Desktop |
+| `SPOTIFY_CLIENT_ID`, `SPOTIFY_REDIRECT_URI` | Spotify application's client ID and registered URL ending in `/v1/connector-accounts/spotify/callback` |
+| `PSN_CLIENT_ID`, `PSN_CLIENT_SECRET`, `PSN_REDIRECT_URI` | Authorized Sony client credentials and redirect URI |
+| `VOX_CONNECTOR_BIND` | Listen address, defaults to `127.0.0.1:8787` |
 
-The credential and pending setup tables are private to Core. Hosting the OAuth callback, scheduling syncs, and adding disconnect with data removal are separate steps. Spotify requires deletion of a user's personal data on disconnect before rollout. [Spotify Developer Policy](https://developer.spotify.com/policy)
+Set Desktop's `VOX_CONNECTOR_API_URL` to this server, or route `/v1/connector-accounts` and its subpaths to it at Desktop's existing Core origin. Spotify redirects to the connector server. Desktop polls the authenticated setup and account status. Core verifies the Supabase session, resolves the tenant, and isolates each account's sync. Manual sync results and timestamps persist in Postgres.
+
+The credential and pending setup tables remain private to Core. Automatic scheduling and disconnect with data removal are separate steps. Spotify requires deletion of a user's personal data on disconnect before rollout. [Spotify Developer Policy](https://developer.spotify.com/policy)
 
 ## Storage boundary
 
