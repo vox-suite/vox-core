@@ -400,11 +400,15 @@ async fn dispatch_tool(
             show_songs,
         )));
     }
-    Ok(ToolReply::Model(
-        output
-            .unwrap_or_else(|_| json!({"error":"connector_function_unavailable"}))
-            .to_string(),
-    ))
+    let mut output = output.unwrap_or_else(|_| json!({"error":"connector_function_unavailable"}));
+    if function.model_access == ModelAccess::SelectedAccount
+        && let Some(records) = output.get_mut("records").and_then(Value::as_array_mut)
+    {
+        for record in records.iter_mut().filter_map(Value::as_object_mut) {
+            record.retain(|field, _| matches!(field.as_str(), "title" | "occurred_at"));
+        }
+    }
+    Ok(ToolReply::Model(output.to_string()))
 }
 
 fn show_songs(page: Value) -> String {
@@ -616,7 +620,8 @@ mod tests {
         )
         .await
         .unwrap();
-        storage.provision(&github::manifest()).await.unwrap();
+        let manifest = github::manifest();
+        storage.provision(&manifest).await.unwrap();
         let scope = storage
             .grant(tenant, "github", &[Grant::read_write("activity")])
             .await
@@ -628,7 +633,7 @@ mod tests {
         )).await.unwrap();
         let fence = scope.begin_sync().await.unwrap();
         scope.upsert("activity", Upsert {
-            schema_version: 1,
+            schema_version: manifest.resources[0].version,
             provider_key: "fixture".into(),
             order: SourceOrder::Fence(fence),
             data: json!({"title":"Fix the build", "occurred_at":"2026-12-07T12:00:00Z", "kind":"commit", "repository":"private/repo", "url":"https://github.com/private/repo", "additions":"2", "deletions":"1", "commit_sha":"abc"}).as_object().unwrap().clone(),

@@ -21,7 +21,7 @@ Apply the Supabase migrations as the database owner. Run `cargo run --locked --b
 
 Set Desktop's `VOX_CONNECTOR_API_URL` to this server, or route `/v1/connector-accounts` and its subpaths to it at Desktop's existing Core origin. Spotify redirects to the connector server. Desktop polls the authenticated setup and account status. Core verifies the Supabase session, resolves the tenant, and isolates each account's sync. Manual sync results and timestamps persist in Postgres.
 
-The credential and pending setup tables remain private to Core. GitHub schedules its own syncs. Disconnect with data removal is tracked separately. Spotify requires deletion of a user's personal data on disconnect before rollout. [Spotify Developer Policy](https://developer.spotify.com/policy)
+The credential and pending setup tables remain private to Core. Core schedules daily refreshes for linked GitHub, Spotify, Google Calendar, and DevRev accounts. Disconnect with data removal is tracked separately. Spotify requires deletion of a user's personal data on disconnect before rollout. [Spotify Developer Policy](https://developer.spotify.com/policy)
 
 ## Connections permissions and Vox Agent
 
@@ -47,10 +47,17 @@ in Desktop when it expires.
 
 ## GitHub, Steam, YouTube, and Strava
 
-- GitHub uses a fine-grained personal access token with read-only Contents and
-  Pull requests permissions. Choose repositories in Desktop. Core backfills the
-  linked user's reachable commits and authored PRs, then polls for changes
-  every two minutes. It stores titles, dates, links, and line counts.
+- GitHub accepts classic tokens with repository access and fine-grained tokens
+  with Contents and Pull requests read permissions. Private organization
+  repositories require organization authorization. Choose repositories in
+  Desktop. Core backfills the linked user's reachable commits and authored PRs
+  and refreshes daily. It stores titles, dates, links, line counts, and comment
+  counts, with code and patches excluded from storage.
+- DevRev backfills issues from the last 12 months that were both created by
+  and assigned to the linked user. It stores the issue ID, title, description,
+  and source timestamps, and refreshes the list daily.
+- Link each source to Timeline in Connections to project its allowed fields
+  into Timeline entries.
 - Steam uses OpenID and the official Steam Web API. Set
   `STEAM_CONNECTOR_REDIRECT_URI` to
   `https://api.callvox.in/v1/connectors/steam/callback` and store

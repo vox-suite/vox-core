@@ -4,8 +4,8 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use uuid::{Uuid, uuid};
 use vox_connections::{
-    Create, Data, Delete, Field, FieldType, Manifest, Receipt, Resource, Result, SourceOrder,
-    Storage, StorageError, Update, Upsert,
+    Create, Data, Delete, Field, FieldType, Manifest, Resource, Result, SourceOrder, Storage,
+    StorageError, Update, Upsert,
 };
 
 use crate::policy::Operation;
@@ -590,44 +590,45 @@ impl<'a> Timeline<'a> {
             .get("title")
             .and_then(Value::as_str)
             .ok_or_else(|| StorageError::Invalid("activity title is required".into()))?;
-        let occurred_at = projection
+        let occurred_at: DateTime<Utc> = projection
             .data
             .get("occurred_at")
             .and_then(Value::as_str)
             .and_then(|time| time.parse().ok())
             .ok_or_else(|| StorageError::Invalid("activity timestamp is invalid".into()))?;
-        self.project(
-            projection.tenant,
-            projection.link_id,
-            projection.source_module,
-            projection.receipt,
-            title,
-            occurred_at,
-        )
-        .await
-    }
-
-    pub(crate) async fn project(
-        &self,
-        tenant: Uuid,
-        link: Uuid,
-        source_module: &str,
-        source: &Receipt,
-        title: &str,
-        occurred_at: DateTime<Utc>,
-    ) -> Result<()> {
-        let scope = self.scope(tenant).await?;
+        let mut metadata = projection.data.clone();
+        metadata.remove("title");
+        metadata.remove("occurred_at");
+        let scope = self.scope(projection.tenant).await?;
+        let source = projection.receipt;
+        let link = projection.link_id;
+        let source_module = projection.source_module;
         let reference = &source.source;
         let provider_key = format!(
             "{link}:{}:{}:{}",
             reference.instance_id, reference.resource, reference.record_id
         );
+        let summary = metadata
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| {
+                let repo = metadata.get("repository")?.as_str()?;
+                let additions = metadata.get("additions")?.as_str()?;
+                let deletions = metadata.get("deletions")?.as_str()?;
+                let mut summary = format!("{repo} · +{additions} / −{deletions}");
+                if let Some(comments) = metadata.get("comment_count").and_then(Value::as_str) {
+                    summary.push_str(&format!(" · {comments} comments"));
+                }
+                Some(summary)
+            });
         let result = scope.upsert(RESOURCE, Upsert {
             schema_version: 1, provider_key,
                     order: SourceOrder::Revision(source.revision),
             data: data(json!({
                 "title": validated_title(title)?, "occurred_at": occurred_at, "time_precision": "second",
-                "content_json": "{}", "input_link": link, "source_module": source_module,
+                "summary": summary, "content_json": json!(metadata).to_string(),
+                "input_link": link, "source_module": source_module,
                 "source_instance": reference.instance_id, "source_record": reference.record_id,
             }))?,
         }).await;
@@ -761,7 +762,7 @@ mod tests {
             .await
             .unwrap();
         let manual_id: Uuid = serde_json::from_value(manual["event"]["id"].clone()).unwrap();
-        let source = Receipt {
+        let source = vox_connections::Receipt {
             source: vox_connections::SourceRef {
                 instance_id: Uuid::new_v4(),
                 resource: "activity".into(),
@@ -771,14 +772,17 @@ mod tests {
         };
         for _ in 0..2 {
             timeline
-                .project(
+                .receive_activity(crate::module_links::Projection {
                     tenant,
-                    link,
-                    "connector_fixture",
-                    &source,
-                    "Projected event",
-                    occurred_at,
-                )
+                    link_id: link,
+                    source_module: "connector_fixture",
+                    receipt: &source,
+                    data: data(json!({
+                        "title": "Projected event", "occurred_at": occurred_at,
+                        "description": "Source notes",
+                    }))
+                    .unwrap(),
+                })
                 .await
                 .unwrap();
         }
@@ -810,6 +814,12 @@ mod tests {
             result["events"][0]["event"]["id"],
             page["events"][0]["event"]["id"]
         );
+        let projected = [result["events"][0].clone(), page["events"][0].clone()]
+            .into_iter()
+            .find(|entry| entry["event"]["title"] == "Projected event")
+            .unwrap();
+        assert_eq!(projected["event"]["summary"], "Source notes");
+        assert_eq!(projected["event"]["content"]["description"], "Source notes");
         let summaries = || DaysQuery {
             start_at: occurred_at - Duration::hours(23),
             end_at: occurred_at + Duration::seconds(1),

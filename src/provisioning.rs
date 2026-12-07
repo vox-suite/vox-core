@@ -123,9 +123,7 @@ impl StorageHost {
                 .await
                 .map_err(backend)?;
             } else {
-                if resource.version != 1 {
-                    return Err(StorageError::SchemaConflict);
-                }
+                // A fresh store can create the installed declaration directly.
                 create_resource(&tx, &manifest.module, resource).await?;
             }
         }

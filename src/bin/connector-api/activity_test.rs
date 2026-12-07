@@ -62,7 +62,13 @@ async fn activity_socket_routes_committed_writes_only_to_the_owning_tenant() {
             .grant(user, &manifest.module, &[Grant::read_write(&resource)])
             .await
             .unwrap();
-        connectors.push((manifest.module, resource, scope, data));
+        connectors.push((
+            manifest.module,
+            resource,
+            manifest.resources[0].version,
+            scope,
+            data,
+        ));
     }
     let state = AppState {
         service: Arc::new(ConnectionService::new(storage, &[0; 32], None, None).unwrap()),
@@ -173,11 +179,11 @@ async fn activity_socket_routes_committed_writes_only_to_the_owning_tenant() {
         .await
         .unwrap();
 
-    for (module, resource, scope, data) in connectors {
+    for (module, resource, version, scope, data) in connectors {
         let fence = scope.begin_sync().await.unwrap();
         let data: vox_connections::Data = serde_json::from_value(data).unwrap();
         let write = || Upsert {
-            schema_version: 1,
+            schema_version: version,
             provider_key: "fixture".into(),
             order: SourceOrder::Fence(fence),
             data: data.clone(),

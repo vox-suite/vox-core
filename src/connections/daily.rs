@@ -126,7 +126,10 @@ impl ConnectionService {
             .storage
             .admin
             .query_one(stmt(
-                "SELECT github_repositories, github_synced_through, github_branch_heads FROM vox_connectors.accounts a
+                "SELECT github_repositories,
+                 CASE WHEN github_metadata_version = 2 THEN github_synced_through END AS github_synced_through,
+                 CASE WHEN github_metadata_version = 2 THEN github_branch_heads ELSE '{}'::jsonb END AS github_branch_heads
+             FROM vox_connectors.accounts a
              JOIN vox_storage.bindings b USING (tenant_id, instance_id)
              WHERE a.tenant_id = $1 AND a.instance_id = $2 AND a.provider = 'github' AND b.active",
                 [tenant.into(), instance.into()],
@@ -152,7 +155,7 @@ impl ConnectionService {
         let heads =
             serde_json::to_value(heads).map_err(|_| vox_connections::StorageError::Backend)?;
         self.storage.admin.execute(stmt(
-            "UPDATE vox_connectors.accounts SET github_branch_heads = $4
+            "UPDATE vox_connectors.accounts SET github_branch_heads = $4, github_metadata_version = 2
              WHERE tenant_id = $1 AND instance_id = $2 AND provider = 'github' AND github_repositories = $3",
             [tenant.into(), instance.into(), selected.into(), heads.into()],
         )).await.map_err(backend)?;
@@ -211,7 +214,18 @@ impl ConnectionService {
         })
     }
 
-    pub async fn poll_github(self: Arc<Self>) {
+    pub async fn poll_daily_connectors(self: Arc<Self>) {
+        let availability = self.provider_availability();
+        let providers: Vec<_> = [
+            Provider::Github,
+            Provider::Spotify,
+            Provider::GoogleCalendar,
+            Provider::DevRev,
+        ]
+        .into_iter()
+        .filter(|provider| availability[provider.module()] == true)
+        .map(|provider| provider.module().to_owned())
+        .collect();
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -219,12 +233,15 @@ impl ConnectionService {
             let rows = self.storage.admin.query_all(stmt(
                 "SELECT a.tenant_id, a.instance_id FROM vox_connectors.accounts a
                  JOIN vox_storage.bindings b USING (tenant_id, instance_id)
-                 WHERE a.provider = 'github' AND cardinality(a.github_repositories) > 0
+                 LEFT JOIN vox_connectors.module_contracts c ON c.tenant_id = a.tenant_id AND c.module = a.provider
+                 WHERE a.provider = ANY($1) AND (a.provider <> 'github' OR cardinality(a.github_repositories) > 0)
                    AND b.active AND a.sync_error IS DISTINCT FROM 'reconnect_required'
+                   AND COALESCE((c.contract->>'sync_to_database')::boolean, TRUE)
                    AND (a.sync_state <> 'running' OR a.sync_deadline <= now())
                    AND (a.last_attempt_at IS NULL OR a.last_attempt_at <= now() -
-                       CASE WHEN a.sync_state = 'failed' THEN interval '15 minutes' ELSE interval '2 minutes' END)
-                 ORDER BY a.last_attempt_at NULLS FIRST LIMIT 8", [],
+                       CASE WHEN a.sync_error = 'rate_limited' THEN interval '2 hours'
+                            WHEN a.sync_state = 'failed' THEN interval '15 minutes' ELSE interval '1 day' END)
+                 ORDER BY a.last_attempt_at NULLS FIRST LIMIT 8", [providers.clone().into()],
             )).await;
             match rows {
                 Ok(rows) => {
@@ -235,11 +252,11 @@ impl ConnectionService {
                             continue;
                         };
                         if let Err(error) = self.start_sync(tenant, instance).await {
-                            tracing::debug!(%error, "GitHub sync was not queued");
+                            tracing::debug!(%error, "Daily connector sync was not queued");
                         }
                     }
                 }
-                Err(error) => tracing::warn!(%error, "Could not schedule GitHub sync"),
+                Err(error) => tracing::warn!(%error, "Could not schedule daily connector sync"),
             }
         }
     }

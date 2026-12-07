@@ -416,7 +416,11 @@ async fn devrev_link(
     Tenant(tenant): Tenant,
     Json(input): Json<DevRevLink>,
 ) -> Result<Json<vox_core::connections::ConnectedAccount>, ApiError> {
-    Ok(Json(state.service.link_devrev(tenant, &input.pat).await?))
+    let account = state.service.link_devrev(tenant, &input.pat).await?;
+    if let Err(error) = state.service.start_sync(tenant, account.instance_id).await {
+        tracing::debug!(%error, "DevRev initial sync was not queued");
+    }
+    Ok(Json(account))
 }
 
 async fn github_link(
@@ -641,12 +645,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let storage = StorageHost::connect(&admin, &runtime).await?;
     vox_core::timeline::Timeline::initialize(&storage).await?;
+    storage.provision(&github::manifest()).await?;
+    storage.provision(&devrev::manifest()).await?;
     let service = Arc::new(
         ConnectionService::new(storage, &key, spotify, playstation)?
             .with_more_providers(google, gmail, devrev)
             .with_activity_providers(github::Client::new()?, steam),
     );
-    tokio::spawn(Arc::clone(&service).poll_github());
+    tokio::spawn(Arc::clone(&service).poll_daily_connectors());
     tokio::spawn(Arc::clone(&service).poll_module_links());
     let state = AppState {
         service,
