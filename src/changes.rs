@@ -52,8 +52,9 @@ impl ScopedStorage {
         receipt: &Receipt,
         kind: ChangeKind,
     ) -> StorageResult<()> {
+        let change = Uuid::new_v4();
         ActiveModel {
-            id: Set(Uuid::new_v4()),
+            id: Set(change),
             tenant_id: Set(self.tenant),
             instance_id: Set(self.instance),
             resource_id: Set(resource.id),
@@ -65,6 +66,13 @@ impl ScopedStorage {
         .insert(tx)
         .await
         .map_err(backend)?;
+        tx.execute(crate::stmt(
+            "INSERT INTO vox_storage.module_deliveries (link_id, change_id)
+             SELECT l.id, $1 FROM vox_storage.module_links l
+             WHERE l.tenant_id = $2 AND l.source_instance = $3 AND l.source_module = $4 AND l.source_resource = $5",
+            [change.into(), self.tenant.into(), self.instance.into(), self.module.clone().into(),
+             resource.resource.name.clone().into()],
+        )).await.map_err(backend)?;
         Ok(())
     }
 

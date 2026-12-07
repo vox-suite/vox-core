@@ -25,6 +25,8 @@ The credential and pending setup tables remain private to Core. GitHub schedules
 
 ## Connections permissions and Vox Agent
 
+See [the module architecture](docs/module-architecture.md) for connector registration and how inputs, exports, and scoped permissions work.
+
 Desktop reads the authenticated `GET /v1/connector-accounts/topology` endpoint for effective permission edges. The response labels this slice as partial while other Vox runtimes move onto the shared policy. Spotify's playback handle has read and write permissions. Deleting a record requires a separate grant.
 
 Set `VOX_AGENT_MODEL` and the server-side `OPENAI_API_KEY` to enable the Vox Agent text entry point and its Orchestrator edge. The first tool reads the server clock. Agent dispatch receives no connector data.

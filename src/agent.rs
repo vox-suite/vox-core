@@ -8,6 +8,23 @@ use crate::policy::{Operation, Rule};
 
 const OPENAI_CHAT_URL: &str = "https://api.openai.com/v1/chat/completions";
 const TIME_TOOL: &str = "get_utc_time";
+
+struct ToolRegistration {
+    name: &'static str,
+    description: &'static str,
+    run: fn(Value) -> Result<Value, AgentError>,
+}
+
+const TOOLS: &[ToolRegistration] = &[ToolRegistration {
+    name: TIME_TOOL,
+    description: "Read the current time in UTC from Vox Core.",
+    run: |args| {
+        if !args.as_object().is_some_and(|fields| fields.is_empty()) {
+            return Err(AgentError::Upstream);
+        }
+        Ok(json!({"utc": chrono::Utc::now().to_rfc3339()}))
+    },
+}];
 const MAX_MESSAGE_BYTES: usize = 4_096;
 const MAX_RESPONSE_BYTES: usize = 32_768;
 const MAX_TOOL_ROUNDS: usize = 2;
@@ -111,7 +128,18 @@ impl Agent {
     }
 
     async fn complete(&self, messages: &[Value]) -> Result<Completion, AgentError> {
-        let mut response = self.client.post(&self.url)
+        let model_rule = Rule::service("orchestrator", "model").ok_or(AgentError::Denied)?;
+        authorize_dispatch(&model_rule)?;
+        let tools: Vec<Value> = TOOLS.iter().map(|tool| json!({
+            "type": "function",
+            "function": {
+                "name": tool.name, "description": tool.description, "strict": true,
+                "parameters": { "type": "object", "properties": {}, "required": [], "additionalProperties": false }
+            }
+        })).collect();
+        let mut response = self
+            .client
+            .post(&self.url)
             .bearer_auth(&self.api_key)
             .json(&json!({
                 "model": self.model,
@@ -119,17 +147,10 @@ impl Agent {
                 "store": false,
                 "max_completion_tokens": 1024,
                 "parallel_tool_calls": false,
-                "tools": [{
-                    "type": "function",
-                    "function": {
-                        "name": TIME_TOOL,
-                        "description": "Read the current time in UTC from Vox Core.",
-                        "strict": true,
-                        "parameters": { "type": "object", "properties": {}, "required": [], "additionalProperties": false }
-                    }
-                }],
+                "tools": tools,
             }))
-            .send().await
+            .send()
+            .await
             .and_then(reqwest::Response::error_for_status)
             .map_err(|_| AgentError::Upstream)?;
         let mut body = Vec::new();
@@ -153,18 +174,16 @@ fn authorize_dispatch(rule: &Rule) -> Result<(), AgentError> {
 
 fn dispatch_tool(rule: &Rule, call: &ToolCall) -> Result<String, AgentError> {
     authorize_dispatch(rule)?;
-    if call.kind != "function" || call.id.is_empty() || call.function.name != TIME_TOOL {
+    if call.kind != "function" || call.id.is_empty() {
         return Err(AgentError::Upstream);
     }
-    let arguments = serde_json::from_str::<Value>(&call.function.arguments)
-        .map_err(|_| AgentError::Upstream)?;
-    if !arguments
-        .as_object()
-        .is_some_and(|fields| fields.is_empty())
-    {
-        return Err(AgentError::Upstream);
-    }
-    Ok(json!({"utc": chrono::Utc::now().to_rfc3339()}).to_string())
+    let tool = TOOLS
+        .iter()
+        .find(|tool| tool.name == call.function.name)
+        .ok_or(AgentError::Upstream)?;
+    let arguments =
+        serde_json::from_str(&call.function.arguments).map_err(|_| AgentError::Upstream)?;
+    Ok((tool.run)(arguments)?.to_string())
 }
 
 #[derive(Deserialize)]

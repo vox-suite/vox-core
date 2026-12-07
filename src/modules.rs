@@ -1,0 +1,145 @@
+use std::sync::LazyLock;
+
+use vox_connections::{
+    ACTIVITY_SCHEMA, Export, Input, Manifest, ModuleKind, ModuleSpec, ServiceAccess,
+    ServiceOperation, Setup, Slot, StorageAccess,
+};
+
+use crate::connections::Provider;
+
+static CATALOG: LazyLock<Vec<ModuleSpec>> = LazyLock::new(|| {
+    let service = |id: &str, label, description| {
+        ModuleSpec::new(
+            Manifest {
+                module: id.into(),
+                resources: vec![],
+            },
+            label,
+            description,
+            ModuleKind::Core,
+        )
+    };
+    let mut agent = service(
+        "agent",
+        "Vox Agent",
+        "Requests tool calls through the Orchestrator",
+    );
+    agent.setup = Some(Setup {
+        kind: "chat",
+        ..Setup::OAUTH
+    });
+    agent.service_access.push(ServiceAccess {
+        target: "orchestrator",
+        operation: ServiceOperation::Invoke,
+        purpose: "Dispatch registered agent tools",
+    });
+    let mut orchestrator = service(
+        "orchestrator",
+        "Orchestrator",
+        "Routes authorized tools and model requests",
+    );
+    orchestrator.service_access.push(ServiceAccess {
+        target: "model",
+        operation: ServiceOperation::Invoke,
+        purpose: "Generate the next step of an authorized turn",
+    });
+    let mut timeline = ModuleSpec::new(
+        crate::timeline::manifest(),
+        "Timeline",
+        "Dated activity and user-created entries",
+        ModuleKind::Module,
+    );
+    timeline.storage.push(StorageAccess {
+        resource: "events".into(),
+        read: true,
+        write: true,
+        delete: true,
+        purpose: "Store and manage user-owned Timeline entries",
+    });
+    timeline.inputs.push(Input {
+        id: "activity",
+        schema: ACTIVITY_SCHEMA,
+        purpose: "Show selected source activity on Timeline",
+    });
+    timeline.exports.push(Export {
+        id: "entries",
+        resource: "events".into(),
+        schema: "timeline.entries.v1",
+        fields: vec!["title", "occurred_at"],
+        purpose: "Read an explicitly shared Timeline display projection",
+        activity: None,
+    });
+    timeline.slots = vec![
+        Slot {
+            id: "summary",
+            capacity: 1,
+        },
+        Slot {
+            id: "detail",
+            capacity: 1,
+        },
+    ];
+    let mut specs = vec![
+        agent,
+        orchestrator,
+        service("model", "Model", "Completes bounded agent turns"),
+        service(
+            "database",
+            "Database",
+            "Stores tenant-scoped module records",
+        ),
+        timeline,
+    ];
+    specs.extend(Provider::ALL.map(Provider::module_spec));
+    for spec in &specs {
+        spec.validate()
+            .unwrap_or_else(|error| panic!("invalid module {}: {error}", spec.id));
+    }
+    specs
+});
+
+pub fn catalog() -> &'static [ModuleSpec] {
+    &CATALOG
+}
+
+pub fn spec(id: &str) -> Option<&'static ModuleSpec> {
+    catalog().iter().find(|module| module.id == id)
+}
+
+pub fn module_catalog(
+    providers: serde_json::Value,
+    agent_enabled: bool,
+    timeline_instance: uuid::Uuid,
+) -> (Vec<serde_json::Value>, Vec<crate::policy::TopologyEdge>) {
+    use crate::policy::{Rule, TopologyEdge};
+    use serde_json::Value;
+    let enabled = |spec: &ModuleSpec| match spec.kind {
+        ModuleKind::Connector => providers[&spec.id].as_bool().unwrap_or(false),
+        _ if matches!(spec.id.as_str(), "agent" | "orchestrator" | "model") => agent_enabled,
+        _ => true,
+    };
+    let mut edges = Vec::new();
+    let descriptors = catalog()
+        .iter()
+        .map(|spec| {
+            if enabled(spec) {
+                for access in &spec.service_access {
+                    if crate::modules::spec(access.target).is_some_and(enabled)
+                        && let Some(rule) = Rule::service(&spec.id, access.target)
+                    {
+                        edges.push(TopologyEdge::service(&spec.id, access.target, rule));
+                    }
+                }
+            }
+            let mut value = serde_json::to_value(spec).expect("module catalog is serializable");
+            value["available"] = enabled(spec).into();
+            value["instance_id"] = if spec.id == crate::timeline::MODULE {
+                timeline_instance.to_string().into()
+            } else {
+                Value::Null
+            };
+            value
+        })
+        .collect();
+    (descriptors, edges)
+}

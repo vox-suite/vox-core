@@ -2,9 +2,12 @@ pub mod activity;
 pub mod agent;
 mod changes;
 pub mod connections;
+pub mod module_links;
+pub mod modules;
 pub mod policy;
 mod provisioning;
 mod records;
+pub mod timeline;
 
 use sea_orm::{
     ConnectionTrait, Database, DatabaseConnection, DatabaseTransaction, DbBackend, DbErr,
@@ -14,6 +17,7 @@ use uuid::Uuid;
 use vox_connections::{Manifest, Result, StorageError};
 
 pub use changes::{Change, ChangeKind};
+pub use modules::module_catalog;
 pub use policy::Grant;
 use policy::{Operation, TopologyEdge};
 

@@ -18,7 +18,7 @@ use vox_core::{
     StorageHost,
     agent::{Agent, AgentError},
     connections::{ConnectionError, ConnectionService, OAuthLink, Provider},
-    policy::{Rule, TopologyEdge},
+    policy::Rule,
 };
 
 #[path = "connector-api/activity_socket.rs"]
@@ -26,6 +26,11 @@ mod activity_socket;
 #[cfg(test)]
 #[path = "connector-api/activity_test.rs"]
 mod activity_test;
+#[path = "connector-api/timeline_api.rs"]
+mod timeline_api;
+#[cfg(test)]
+#[path = "connector-api/timeline_test.rs"]
+mod timeline_test;
 
 const CALLBACK: &str = "/v1/connector-accounts/spotify/callback";
 const REGISTERED_SPOTIFY_CALLBACK: &str = "/v1/connectors/spotify/callback";
@@ -103,6 +108,21 @@ impl IntoResponse for ApiError {
     }
 }
 
+impl From<vox_connections::StorageError> for ApiError {
+    fn from(error: vox_connections::StorageError) -> Self {
+        use vox_connections::StorageError;
+        match error {
+            StorageError::Denied => Self(StatusCode::FORBIDDEN, "permission_denied"),
+            StorageError::NotFound => Self(StatusCode::NOT_FOUND, "not_found"),
+            StorageError::Invalid(_) => Self(StatusCode::BAD_REQUEST, "invalid_input"),
+            StorageError::Conflict | StorageError::OperationConflict => {
+                Self(StatusCode::CONFLICT, "conflict")
+            }
+            _ => Self(StatusCode::INTERNAL_SERVER_ERROR, "unavailable"),
+        }
+    }
+}
+
 impl From<ConnectionError> for ApiError {
     fn from(error: ConnectionError) -> Self {
         match error {
@@ -143,11 +163,43 @@ async fn topology(
     State(state): State<AppState>,
     Tenant(tenant): Tenant,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let mut edges = state.service.storage_edges(tenant).await?;
-    if state.agent.is_some() {
-        edges.push(TopologyEdge::agent_dispatch());
-    }
-    Ok(Json(json!({ "coverage": "partial", "edges": edges })))
+    let timeline_instance = state.service.timeline_instance(tenant).await?;
+    let providers = state.service.provider_availability();
+    let (modules, mut edges) =
+        vox_core::module_catalog(providers, state.agent.is_some(), timeline_instance);
+    edges.extend(state.service.storage_edges(tenant).await?);
+    let links = state.service.module_links().list(tenant).await?;
+    edges.extend(vox_core::module_links::ModuleLinks::edges(&links));
+    Ok(Json(
+        json!({ "coverage": "partial", "modules": modules, "edges": edges }),
+    ))
+}
+
+async fn list_module_links(
+    State(state): State<AppState>,
+    Tenant(tenant): Tenant,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let links = state.service.module_links().list(tenant).await?;
+    Ok(Json(json!({"links": links})))
+}
+
+async fn create_module_link(
+    State(state): State<AppState>,
+    Tenant(tenant): Tenant,
+    Json(request): Json<vox_core::module_links::LinkRequest>,
+) -> Result<Json<vox_core::module_links::ModuleLink>, ApiError> {
+    Ok(Json(
+        state.service.module_links().create(tenant, request).await?,
+    ))
+}
+
+async fn delete_module_link(
+    State(state): State<AppState>,
+    Tenant(tenant): Tenant,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    state.service.module_links().delete(tenant, id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
@@ -374,6 +426,15 @@ fn app(state: AppState) -> Router {
         .route("/v1/connector-accounts", get(accounts))
         .route("/v1/connector-accounts/topology", get(topology))
         .route("/v1/connector-accounts/agent/chat", post(agent_chat))
+        .route(
+            "/v1/connector-accounts/module-links",
+            get(list_module_links).post(create_module_link),
+        )
+        .route(
+            "/v1/connector-accounts/module-links/{id}",
+            axum::routing::delete(delete_module_link),
+        )
+        .merge(timeline_api::routes())
         .route("/v1/canvas/activity", get(activity_socket::connect))
         .route("/v1/connector-accounts/{provider}/start", post(oauth_start))
         .route(CALLBACK, get(spotify_callback))
@@ -501,12 +562,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let storage = StorageHost::connect(&admin, &runtime).await?;
+    vox_core::timeline::Timeline::initialize(&storage).await?;
     let service = Arc::new(
         ConnectionService::new(storage, &key, spotify, playstation)?
             .with_more_providers(google, gmail, devrev)
             .with_activity_providers(github::Client::new()?, steam),
     );
     tokio::spawn(Arc::clone(&service).poll_github());
+    tokio::spawn(Arc::clone(&service).poll_module_links());
     let state = AppState {
         service,
         agent: Agent::from_env()?.map(Arc::new),

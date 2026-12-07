@@ -32,6 +32,9 @@ async fn activity_socket_routes_committed_writes_only_to_the_owning_tenant() {
     let admin = env::var("VOX_TEST_ADMIN_URL").unwrap();
     let runtime = env::var("VOX_TEST_RUNTIME_URL").unwrap();
     let storage = StorageHost::connect(&admin, &runtime).await.unwrap();
+    vox_core::timeline::Timeline::initialize(&storage)
+        .await
+        .unwrap();
     let spotify = spotify::manifest();
     let playstation = playstation::manifest();
     let mut connectors = Vec::new();
@@ -82,11 +85,13 @@ async fn activity_socket_routes_committed_writes_only_to_the_owning_tenant() {
     );
     let observer_topology: serde_json::Value =
         topology("observer").await.unwrap().json().await.unwrap();
-    assert_eq!(observer_topology["edges"], json!([]));
+    let observer_edges = observer_topology["edges"].as_array().unwrap();
+    assert_eq!(observer_edges.len(), 1);
+    assert_eq!(observer_edges[0]["from"], "timeline");
     let owner_topology: serde_json::Value = topology("writer").await.unwrap().json().await.unwrap();
     assert_eq!(owner_topology["coverage"], "partial");
     let edges = owner_topology["edges"].as_array().unwrap();
-    assert_eq!(edges.len(), connectors.len());
+    assert_eq!(edges.len(), connectors.len() + 1);
     let spotify_edge = edges.iter().find(|edge| edge["from"] == "spotify").unwrap();
     assert_eq!(spotify_edge["operations"], json!(["read", "write"]));
     assert_eq!(spotify_edge["resource"], "playback");

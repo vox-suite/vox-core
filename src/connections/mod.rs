@@ -17,7 +17,7 @@ use vox_connections::{
     },
 };
 
-use crate::{Grant, StorageHost, backend, column, policy::Rule, stmt};
+use crate::{Grant, StorageHost, backend, column, stmt};
 use credentials::Cipher;
 
 #[derive(Debug, thiserror::Error)]
@@ -71,22 +71,30 @@ impl Provider {
         }
     }
 
-    fn resource(self) -> &'static str {
-        match self {
-            Self::Spotify => spotify::PLAYBACK,
-            Self::PlayStation => playstation::GAMES,
-            Self::GoogleCalendar => google::Kind::Calendar.resource(),
-            Self::Gmail => google::Kind::Gmail.resource(),
-            Self::DevRev => devrev::WORK,
-            Self::Github => github::ACTIVITY,
-            Self::Steam => steam::GAMES,
-            Self::Youtube => youtube::WATCH_HISTORY,
-            Self::Strava => strava::ACTIVITIES,
-        }
-    }
+    pub const ALL: [Self; 9] = [
+        Self::Spotify,
+        Self::PlayStation,
+        Self::GoogleCalendar,
+        Self::Gmail,
+        Self::DevRev,
+        Self::Github,
+        Self::Steam,
+        Self::Youtube,
+        Self::Strava,
+    ];
 
-    pub(crate) fn storage_policy(self) -> (&'static str, Rule) {
-        (self.resource(), Rule::connector_sync())
+    pub(crate) fn module_spec(self) -> vox_connections::ModuleSpec {
+        match self {
+            Self::Spotify => spotify::module_spec(),
+            Self::PlayStation => playstation::module_spec(),
+            Self::GoogleCalendar => google::Kind::Calendar.module_spec(),
+            Self::Gmail => google::Kind::Gmail.module_spec(),
+            Self::DevRev => devrev::module_spec(),
+            Self::Github => github::module_spec(),
+            Self::Steam => steam::module_spec(),
+            Self::Youtube => youtube::module_spec(),
+            Self::Strava => strava::module_spec(),
+        }
     }
 
     fn google_kind(self) -> Result<google::Kind> {
@@ -184,6 +192,28 @@ pub struct ConnectionService {
 }
 
 impl ConnectionService {
+    pub fn timeline(&self) -> crate::timeline::Timeline<'_> {
+        crate::timeline::Timeline::new(&self.storage)
+    }
+
+    pub async fn timeline_instance(&self, tenant: Uuid) -> Result<Uuid> {
+        Ok(self.timeline().instance_id(tenant).await?)
+    }
+
+    pub fn module_links(&self) -> crate::module_links::ModuleLinks<'_> {
+        crate::module_links::ModuleLinks(&self.storage)
+    }
+
+    pub async fn poll_module_links(self: std::sync::Arc<Self>) {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(3));
+        loop {
+            interval.tick().await;
+            if let Err(error) = self.module_links().deliver().await {
+                tracing::warn!(?error, "Module projection worker could not process changes");
+            }
+        }
+    }
+
     pub async fn ready(&self) -> Result<()> {
         self.storage
             .admin
@@ -343,17 +373,9 @@ impl ConnectionService {
         oauth_setup: Option<Uuid>,
     ) -> Result<ConnectedAccount> {
         let credentials = Credentials::from_tokens(linked.tokens)?;
-        let manifest = match provider {
-            Provider::Spotify => spotify::manifest(),
-            Provider::PlayStation => playstation::manifest(),
-            Provider::GoogleCalendar | Provider::Gmail => provider.google_kind()?.manifest(),
-            Provider::DevRev => devrev::manifest(),
-            Provider::Github => github::manifest(),
-            Provider::Steam => steam::manifest(),
-            Provider::Youtube => youtube::manifest(),
-            Provider::Strava => strava::manifest(),
-        };
-        self.storage.provision(&manifest).await?;
+        let spec = crate::modules::spec(provider.module()).ok_or(ConnectionError::Unavailable)?;
+        self.storage.provision(&spec.manifest()).await?;
+        let grants: Vec<Grant> = spec.storage.iter().map(Grant::from_access).collect();
 
         let tx = self.storage.admin.begin().await.map_err(backend)?;
         let account_id = linked.account.id;
@@ -376,17 +398,11 @@ impl ConnectionService {
             [tenant.into(), provider.module().into(), account_id.clone().into()],
         )).await.map_err(backend)?;
 
-        let (resource, rule) = provider.storage_policy();
         let instance = match prior.as_ref() {
             Some(row) if column::<bool>(row, "active")? => column(row, "instance_id")?,
             _ => self
                 .storage
-                .grant_in(
-                    &tx,
-                    tenant,
-                    provider.module(),
-                    &[Grant::from_rule(resource, &rule)],
-                )
+                .grant_in(&tx, tenant, provider.module(), &grants)
                 .await?
                 .instance_id(),
         };

@@ -1,0 +1,194 @@
+use super::*;
+use axum::http::HeaderMap;
+use tokio::{net::TcpListener, time::timeout};
+use vox_core::timeline::Timeline;
+
+#[tokio::test]
+#[ignore = "requires the isolated database created by deploy/verify.sh"]
+async fn timeline_projection_depends_on_a_live_owned_export_link() {
+    let user = Uuid::new_v4();
+    let observer = Uuid::new_v4();
+    let auth = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let auth_url = format!("http://{}/user", auth.local_addr().unwrap());
+    tokio::spawn(async move {
+        let identity = Router::new().route(
+            "/user",
+            get(move |headers: HeaderMap| async move {
+                let id = match headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|value| value.to_str().ok())
+                {
+                    Some("Bearer writer") => user,
+                    Some("Bearer observer") => observer,
+                    _ => return StatusCode::UNAUTHORIZED.into_response(),
+                };
+                Json(json!({"id": id})).into_response()
+            }),
+        );
+        axum::serve(auth, identity).await.unwrap();
+    });
+    let storage = StorageHost::connect(
+        &env::var("VOX_TEST_ADMIN_URL").unwrap(),
+        &env::var("VOX_TEST_RUNTIME_URL").unwrap(),
+    )
+    .await
+    .unwrap();
+    Timeline::initialize(&storage).await.unwrap();
+    let service = Arc::new(ConnectionService::new(storage, &[0; 32], None, None).unwrap());
+    tokio::spawn(Arc::clone(&service).poll_module_links());
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!(
+        "http://{}/v1/connector-accounts",
+        server.local_addr().unwrap()
+    );
+    tokio::spawn(async move {
+        axum::serve(
+            server,
+            app(AppState {
+                service,
+                agent: None,
+                auth_client: reqwest::Client::new(),
+                auth_user_url: auth_url.parse().unwrap(),
+                auth_key: "fixture".into(),
+            }),
+        )
+        .await
+        .unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let get = |path: &str, who: &str| client.get(format!("{base}{path}")).bearer_auth(who);
+    let post = |path: &str, who: &str, body: serde_json::Value| {
+        client
+            .post(format!("{base}{path}"))
+            .bearer_auth(who)
+            .json(&body)
+    };
+    let read = |response: reqwest::Response| async {
+        response
+            .error_for_status()
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap()
+    };
+    let entries = |who: &str| post("/timeline/events/query", who, json!({}));
+    assert_eq!(
+        read(entries("writer").send().await.unwrap()).await["events"],
+        json!([])
+    );
+
+    let csv = "Activity ID,Activity Name,Activity Date,Activity Type\n20,Fixture walk,2025-01-02T04:30:00Z,Walk\n";
+    assert_eq!(
+        post("/strava/import", "writer", json!({"contents": csv}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    let instance = timeout(Duration::from_secs(8), async {
+        loop {
+            let body = read(get("", "writer").send().await.unwrap()).await;
+            if let Some(account) = body["accounts"].as_array().unwrap().iter().find(|account| {
+                account["provider"] == "strava" && account["sync_state"] == "succeeded"
+            }) {
+                break account["instance_id"].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        read(entries("writer").send().await.unwrap()).await["events"],
+        json!([])
+    );
+
+    let link_request = json!({
+        "source": {"module":"strava", "instance_id":instance, "export":"activity"},
+        "target_module":"timeline", "input":"activity",
+    });
+    let unauthorized = post("/module-links", "observer", link_request.clone())
+        .send()
+        .await
+        .unwrap();
+    assert!(matches!(
+        unauthorized.status(),
+        StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+    ));
+    let link = read(
+        post("/module-links", "writer", link_request)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let link_id = link["id"].as_str().unwrap();
+    let graph = read(get("/topology", "writer").send().await.unwrap()).await;
+    assert!(graph["edges"].as_array().unwrap().iter().any(|edge| {
+        edge["id"] == link_id && edge["from"] == "strava" && edge["to"] == "timeline"
+    }));
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let projected = read(entries("writer").send().await.unwrap()).await;
+            if projected["events"][0]["event"]["title"] == "Fixture walk" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        read(entries("observer").send().await.unwrap()).await["events"],
+        json!([])
+    );
+
+    let next_csv = "Activity ID,Activity Name,Activity Date,Activity Type\n21,Fresh activity,2025-01-03T04:30:00Z,Walk\n";
+    assert_eq!(
+        post("/strava/import", "writer", json!({"contents": next_csv}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let projected = read(entries("writer").send().await.unwrap()).await;
+            let titles: Vec<_> = projected["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| &row["event"]["title"])
+                .collect();
+            if titles == [&json!("Fresh activity"), &json!("Fixture walk")] {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let response = client
+        .delete(format!("{base}/module-links/{link_id}"))
+        .bearer_auth("writer")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        read(entries("writer").send().await.unwrap()).await["events"],
+        json!([])
+    );
+    let graph = read(get("/topology", "writer").send().await.unwrap()).await;
+    assert!(
+        !graph["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|edge| edge["id"] == link_id)
+    );
+}

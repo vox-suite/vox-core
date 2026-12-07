@@ -20,7 +20,7 @@ compose() {
 }
 
 gzip -dc "$bundle/images.tar.gz" | docker load
-policy_migration=20261207000300_storage_delete_policy.sql
+policy_migration=20261207000500_timeline_module.sql
 policy_upgrade=false
 if [[ -n "$previous" && -f "$bundle/migrations/$policy_migration" && ! -f "$previous/migrations/$policy_migration" ]]; then
   policy_upgrade=true
@@ -35,7 +35,7 @@ else
   compose "$bundle" ps --all
   if [[ "$policy_upgrade" == true ]]; then
     compose "$bundle" stop core
-    echo "Core remains stopped. Restore a release that enforces the storage delete policy." >&2
+    echo "Core remains stopped. Restore a release compatible with the module permissions and delivery schema." >&2
   elif [[ -n "$previous" && "$previous" != "$bundle" ]]; then
     compose "$previous" up -d --wait --wait-timeout 150
   elif [[ -z "$previous" ]]; then

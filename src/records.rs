@@ -30,6 +30,19 @@ struct Stored {
 }
 
 impl ScopedStorage {
+    pub(crate) async fn read_bound(
+        &self,
+        resource: &str,
+        id: Uuid,
+    ) -> Result<(Option<Record>, DatabaseTransaction)> {
+        let store = self.resource(resource, Operation::Read).await?;
+        let stored = store.find(Expr::col(Alias::new("id")).eq(id)).await?;
+        let record = stored
+            .filter(|stored| !stored.deleted)
+            .map(|stored| stored.record);
+        Ok((record, store.tx))
+    }
+
     async fn resource(&self, name: &str, operation: Operation) -> Result<ResourceTransaction<'_>> {
         let (tx, fence) = self.transaction(Some(name), operation).await?;
         resource_lock(&tx, &self.module, name, true).await?;
@@ -424,12 +437,9 @@ impl Storage for ScopedStorage {
     }
 
     async fn get(&self, resource: &str, id: Uuid) -> Result<Option<Record>> {
-        let store = self.resource(resource, Operation::Read).await?;
-        let stored = store.find(Expr::col(Alias::new("id")).eq(id)).await?;
-        store.tx.commit().await.map_err(backend)?;
-        Ok(stored
-            .filter(|stored| !stored.deleted)
-            .map(|stored| stored.record))
+        let (record, tx) = self.read_bound(resource, id).await?;
+        tx.commit().await.map_err(backend)?;
+        Ok(record)
     }
 
     async fn list(&self, resource: &str, cursor: Option<&str>, limit: u32) -> Result<Page> {
