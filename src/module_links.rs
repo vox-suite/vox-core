@@ -1,10 +1,9 @@
 use std::{future::Future, pin::Pin};
 
-use chrono::{DateTime, Utc};
 use sea_orm::{ConnectionTrait, QueryResult, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use vox_connections::{ACTIVITY_SCHEMA, Export, Input, Result, StorageError};
+use vox_connections::{ACTIVITY_SCHEMA, Data, Export, Input, Result, StorageError};
 
 use crate::{
     Grant, StorageHost, backend, column, modules,
@@ -35,12 +34,12 @@ pub struct ModuleLink {
     request: LinkRequest,
 }
 
-struct Projection<'a> {
-    tenant: Uuid,
-    link: &'a ModuleLink,
-    receipt: &'a vox_connections::Receipt,
-    title: &'a str,
-    occurred_at: DateTime<Utc>,
+pub(crate) struct Projection<'a> {
+    pub tenant: Uuid,
+    pub link_id: Uuid,
+    pub source_module: &'a str,
+    pub receipt: &'a vox_connections::Receipt,
+    pub data: Data,
 }
 
 type Receiver = for<'a> fn(
@@ -62,14 +61,7 @@ const RECEIVERS: &[InputBinding] = &[InputBinding {
     project: |host, data| {
         Box::pin(async move {
             crate::timeline::Timeline::new(host)
-                .project(
-                    data.tenant,
-                    data.link.id,
-                    &data.link.request.source.module,
-                    data.receipt,
-                    data.title,
-                    data.occurred_at,
-                )
+                .receive_activity(data)
                 .await
         })
     },
@@ -312,9 +304,6 @@ impl ModuleLinks<'_> {
         if export.resource != resource {
             return Ok(());
         }
-        let Some(fields) = export.activity else {
-            return Ok(());
-        };
         let scoped = self.0.open(tenant, link.request.source.instance_id).await?;
         if scoped.module != link.request.source.module {
             return Err(StorageError::Denied);
@@ -330,29 +319,17 @@ impl ModuleLinks<'_> {
         let (Some(record), Some(_)) = (record, active) else {
             return Ok(());
         };
-        let Some(title) = record
-            .data
-            .get(fields.title)
-            .and_then(serde_json::Value::as_str)
-        else {
-            return Ok(());
-        };
-        let Some(time) = record
-            .data
-            .get(fields.timestamp)
-            .and_then(serde_json::Value::as_str)
-            .and_then(|time| time.parse().ok())
-        else {
+        let Some(data) = export.project(&record.data) else {
             return Ok(());
         };
         (receiver.project)(
             self.0,
             Projection {
                 tenant,
-                link,
+                link_id: link.id,
+                source_module: &link.request.source.module,
                 receipt: &record.receipt,
-                title,
-                occurred_at: time,
+                data,
             },
         )
         .await?;

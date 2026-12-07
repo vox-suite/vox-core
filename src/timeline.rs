@@ -563,6 +563,32 @@ impl<'a> Timeline<'a> {
         Ok(())
     }
 
+    pub(crate) async fn receive_activity(
+        &self,
+        projection: crate::module_links::Projection<'_>,
+    ) -> Result<()> {
+        let title = projection
+            .data
+            .get("title")
+            .and_then(Value::as_str)
+            .ok_or_else(|| StorageError::Invalid("activity title is required".into()))?;
+        let occurred_at = projection
+            .data
+            .get("occurred_at")
+            .and_then(Value::as_str)
+            .and_then(|time| time.parse().ok())
+            .ok_or_else(|| StorageError::Invalid("activity timestamp is invalid".into()))?;
+        self.project(
+            projection.tenant,
+            projection.link_id,
+            projection.source_module,
+            projection.receipt,
+            title,
+            occurred_at,
+        )
+        .await
+    }
+
     pub(crate) async fn project(
         &self,
         tenant: Uuid,
