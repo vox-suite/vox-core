@@ -48,6 +48,12 @@ impl ConnectionService {
         self.storage.activity.subscribe()
     }
 
+    pub fn publish_agent_trace(&self, tenant: Uuid, step: crate::activity::AgentTrace) {
+        self.storage
+            .activity
+            .publish(tenant, Activity::AgentTrace { step });
+    }
+
     pub async fn storage_edges(&self, tenant: Uuid) -> Result<Vec<crate::policy::TopologyEdge>> {
         Ok(self.storage.storage_edges(tenant).await?)
     }
@@ -118,26 +124,33 @@ impl ConnectionService {
             .admin
             .query_one(stmt(
                 "WITH active_account AS (
-               SELECT a.instance_id FROM vox_connectors.accounts a
-               JOIN vox_storage.bindings b USING (tenant_id, instance_id)
+               SELECT a.instance_id, ($4 OR COALESCE((c.contract->>'sync_to_database')::boolean, TRUE)) AS permitted
+               FROM vox_connectors.accounts a
+               LEFT JOIN vox_connectors.module_contracts c
+                 ON c.tenant_id = a.tenant_id AND c.module = a.provider
+               JOIN vox_storage.bindings b ON b.tenant_id = a.tenant_id AND b.instance_id = a.instance_id
                WHERE a.tenant_id = $1 AND a.instance_id = $2 AND b.active
              ), claimed AS (
                UPDATE vox_connectors.accounts SET sync_run_id = $3,
                  sync_deadline = now() + interval '8 minutes', sync_state = 'running',
                  last_attempt_at = now(), sync_error = NULL
-               WHERE instance_id IN (SELECT instance_id FROM active_account)
+               WHERE instance_id IN (SELECT instance_id FROM active_account WHERE permitted)
                  AND (sync_state <> 'running' OR sync_deadline <= now())
                RETURNING instance_id
              )
              SELECT EXISTS(SELECT FROM active_account) AS linked,
+                    EXISTS(SELECT FROM active_account WHERE permitted) AS permitted,
                     EXISTS(SELECT FROM claimed) AS claimed",
-                [tenant.into(), instance.into(), run.into()],
+                [tenant.into(), instance.into(), run.into(), import.is_some().into()],
             ))
             .await
             .map_err(backend)?
             .ok_or(vox_connections::StorageError::Backend)?;
         if !column::<bool>(&row, "linked")? {
             return Err(ConnectionError::NotFound);
+        }
+        if !column::<bool>(&row, "permitted")? {
+            return Err(vox_connections::StorageError::Denied.into());
         }
         if !column::<bool>(&row, "claimed")? {
             return Err(ConnectionError::SyncRunning);

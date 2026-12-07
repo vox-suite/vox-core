@@ -1,30 +1,43 @@
-use std::{env, time::Duration};
+use std::{env, sync::Arc, time::Duration};
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{sync::Semaphore, time::timeout};
+use uuid::Uuid;
 
-use crate::policy::{Operation, Rule};
+use crate::{
+    activity::AgentTrace,
+    connections::{ConnectionService, ConnectorFunction, ModelAccess, Provider},
+    policy::{Operation, Rule},
+};
 
 const OPENAI_CHAT_URL: &str = "https://api.openai.com/v1/chat/completions";
 const TIME_TOOL: &str = "get_utc_time";
 
 struct ToolRegistration {
     name: &'static str,
+    label: &'static str,
+    module: &'static str,
     description: &'static str,
-    run: fn(Value) -> Result<Value, AgentError>,
+    run: fn() -> Value,
 }
 
 const TOOLS: &[ToolRegistration] = &[ToolRegistration {
     name: TIME_TOOL,
+    label: "UTC time",
+    module: "orchestrator",
     description: "Read the current time in UTC from Vox Core.",
-    run: |args| {
-        if !args.as_object().is_some_and(|fields| fields.is_empty()) {
-            return Err(AgentError::Upstream);
-        }
-        Ok(json!({"utc": chrono::Utc::now().to_rfc3339()}))
-    },
+    run: || json!({"utc": chrono::Utc::now().to_rfc3339()}),
 }];
+
+pub(crate) fn capabilities(module: &str) -> Vec<Value> {
+    TOOLS
+        .iter()
+        .filter(|tool| tool.module == module)
+        .map(|tool| json!({ "id": tool.name, "label": tool.label, "purpose": tool.description, "icon": "clock" }))
+        .collect()
+}
 const MAX_MESSAGE_BYTES: usize = 4_096;
 const MAX_RESPONSE_BYTES: usize = 32_768;
 const MAX_TOOL_ROUNDS: usize = 2;
@@ -36,6 +49,70 @@ pub struct Agent {
     api_key: String,
     url: String,
     turns: Semaphore,
+}
+
+pub struct ConnectorTurn<'a> {
+    service: &'a Arc<ConnectionService>,
+    tenant: Uuid,
+    tools: Vec<(Provider, ConnectorFunction, Option<Uuid>)>,
+}
+
+impl<'a> ConnectorTurn<'a> {
+    pub async fn new(
+        service: &'a Arc<ConnectionService>,
+        tenant: Uuid,
+        activity_source: Option<Uuid>,
+    ) -> crate::connections::Result<Self> {
+        let accounts = service.list_accounts(tenant).await?;
+        let available = service.provider_availability();
+        let contracts = service.connector_contracts(tenant).await?;
+        let permitted = |provider: Provider, function: &ConnectorFunction| {
+            contracts
+                .get(provider.module())
+                .is_none_or(|contract| contract.orchestrator.iter().any(|id| id == function.id))
+        };
+        let selected = accounts.iter().find(|account| {
+            Some(account.instance_id) == activity_source
+                && available[account.provider.module()] == true
+                && account.provider.functions().iter().any(|function| {
+                    permitted(account.provider, function)
+                        && matches!(
+                            function.model_access,
+                            ModelAccess::SelectedAccount | ModelAccess::DisplaySelectedAccount
+                        )
+                })
+        });
+        if activity_source.is_some() && selected.is_none() {
+            return Err(crate::connections::ConnectionError::NotFound);
+        }
+        let tools = Provider::ALL
+            .into_iter()
+            .filter(|provider| {
+                available[provider.module()] == true
+                    && accounts.iter().any(|account| account.provider == *provider)
+            })
+            .flat_map(|provider| {
+                provider
+                    .functions()
+                    .into_iter()
+                    .filter(move |function| permitted(provider, function))
+                    .filter_map(move |function| match function.model_access {
+                        ModelAccess::LinkedStatus => Some((provider, function, None)),
+                        ModelAccess::SelectedAccount | ModelAccess::DisplaySelectedAccount => {
+                            selected
+                                .filter(|account| account.provider == provider)
+                                .map(|account| (provider, function, Some(account.instance_id)))
+                        }
+                        ModelAccess::None => None,
+                    })
+            })
+            .collect();
+        Ok(Self {
+            service,
+            tenant,
+            tools,
+        })
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -79,22 +156,54 @@ impl Agent {
         })
     }
 
-    pub async fn chat(&self, message: &str, rule: &Rule) -> Result<String, AgentError> {
+    pub async fn chat(
+        &self,
+        message: &str,
+        rule: &Rule,
+        connectors: Option<&ConnectorTurn<'_>>,
+        trace: impl FnMut(AgentTrace),
+    ) -> Result<String, AgentError> {
         authorize_dispatch(rule)?;
         let message = message.trim();
         if message.is_empty() || message.len() > MAX_MESSAGE_BYTES {
             return Err(AgentError::InvalidMessage);
         }
         let _permit = self.turns.try_acquire().map_err(|_| AgentError::Busy)?;
-        timeout(TURN_TIMEOUT, self.run_tool_loop(message, rule))
-            .await
-            .map_err(|_| AgentError::Upstream)?
+        timeout(
+            TURN_TIMEOUT,
+            self.run_tool_loop(message, rule, connectors, trace),
+        )
+        .await
+        .map_err(|_| AgentError::Upstream)?
     }
 
-    async fn run_tool_loop(&self, message: &str, rule: &Rule) -> Result<String, AgentError> {
+    async fn run_tool_loop(
+        &self,
+        message: &str,
+        rule: &Rule,
+        connectors: Option<&ConnectorTurn<'_>>,
+        mut trace: impl FnMut(AgentTrace),
+    ) -> Result<String, AgentError> {
         let mut messages = vec![json!({"role": "user", "content": message})];
+        let tools: Vec<_> = TOOLS
+            .iter()
+            .map(|tool| tool_schema(tool.name, tool.description, false))
+            .chain(
+                connectors
+                    .into_iter()
+                    .flat_map(|turn| turn.tools.iter())
+                    .map(|(_, function, _)| {
+                        tool_schema(
+                            function.id,
+                            &format!("{}. {}", function.label, function.purpose),
+                            function.model_access == ModelAccess::DisplaySelectedAccount,
+                        )
+                    }),
+            )
+            .collect();
+        trace(AgentTrace::Discover);
         for round in 0..=MAX_TOOL_ROUNDS {
-            let response = self.complete(&messages).await?;
+            let response = self.complete(&messages, &tools).await?;
             let [choice] = response.choices.as_slice() else {
                 return Err(AgentError::Upstream);
             };
@@ -116,7 +225,10 @@ impl Agent {
             if round == MAX_TOOL_ROUNDS {
                 return Err(AgentError::ToolLimit);
             }
-            let output = dispatch_tool(rule, call)?;
+            let output = match dispatch_tool(rule, call, connectors, &mut trace).await? {
+                ToolReply::Model(output) => output,
+                ToolReply::Display(output) => return Ok(output),
+            };
             messages.push(json!({
                 "role": "assistant", "content": assistant.content, "tool_calls": [call],
             }));
@@ -127,16 +239,13 @@ impl Agent {
         Err(AgentError::ToolLimit)
     }
 
-    async fn complete(&self, messages: &[Value]) -> Result<Completion, AgentError> {
+    async fn complete(
+        &self,
+        messages: &[Value],
+        tools: &[Value],
+    ) -> Result<Completion, AgentError> {
         let model_rule = Rule::service("orchestrator", "model").ok_or(AgentError::Denied)?;
         authorize_dispatch(&model_rule)?;
-        let tools: Vec<Value> = TOOLS.iter().map(|tool| json!({
-            "type": "function",
-            "function": {
-                "name": tool.name, "description": tool.description, "strict": true,
-                "parameters": { "type": "object", "properties": {}, "required": [], "additionalProperties": false }
-            }
-        })).collect();
         let mut response = self
             .client
             .post(&self.url)
@@ -172,18 +281,147 @@ fn authorize_dispatch(rule: &Rule) -> Result<(), AgentError> {
     }
 }
 
-fn dispatch_tool(rule: &Rule, call: &ToolCall) -> Result<String, AgentError> {
+fn tool_schema(name: &str, description: &str, date_range: bool) -> Value {
+    let (properties, required) = if date_range {
+        (
+            json!({"start_at":{"type":"string", "description":"Inclusive RFC 3339 timestamp"},
+                "end_at":{"type":"string", "description":"Exclusive RFC 3339 timestamp"}}),
+            json!(["start_at", "end_at"]),
+        )
+    } else {
+        (json!({}), json!([]))
+    };
+    json!({"type": "function", "function": {
+        "name": name, "description": description, "strict": true,
+        "parameters": { "type": "object", "properties": properties, "required": required, "additionalProperties": false }
+    }})
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestedRange {
+    start_at: DateTime<Utc>,
+    end_at: DateTime<Utc>,
+}
+
+enum ToolReply {
+    Model(String),
+    Display(String),
+}
+
+async fn dispatch_tool(
+    rule: &Rule,
+    call: &ToolCall,
+    connectors: Option<&ConnectorTurn<'_>>,
+    trace: &mut impl FnMut(AgentTrace),
+) -> Result<ToolReply, AgentError> {
     authorize_dispatch(rule)?;
     if call.kind != "function" || call.id.is_empty() {
         return Err(AgentError::Upstream);
     }
-    let tool = TOOLS
-        .iter()
-        .find(|tool| tool.name == call.function.name)
-        .ok_or(AgentError::Upstream)?;
-    let arguments =
+    let arguments: Value =
         serde_json::from_str(&call.function.arguments).map_err(|_| AgentError::Upstream)?;
-    Ok((tool.run)(arguments)?.to_string())
+    let empty_arguments = arguments
+        .as_object()
+        .is_some_and(|fields| fields.is_empty());
+    if let Some(tool) = TOOLS.iter().find(|tool| tool.name == call.function.name) {
+        if !empty_arguments {
+            return Err(AgentError::Upstream);
+        }
+        trace(AgentTrace::Invoke {
+            module: tool.module,
+            capability: tool.name,
+            from_agent: true,
+        });
+        return Ok(ToolReply::Model((tool.run)().to_string()));
+    }
+    let turn = connectors.ok_or(AgentError::Upstream)?;
+    let (provider, function, instance) = turn
+        .tools
+        .iter()
+        .find(|(_, function, _)| function.id == call.function.name)
+        .ok_or(AgentError::Upstream)?;
+    if turn
+        .service
+        .connector_contracts(turn.tenant)
+        .await
+        .map_err(|_| AgentError::Upstream)?
+        .get(provider.module())
+        .is_some_and(|contract| !contract.orchestrator.iter().any(|id| id == function.id))
+    {
+        return Err(AgentError::Denied);
+    }
+    let display = function.model_access == ModelAccess::DisplaySelectedAccount;
+    let arguments = if display {
+        let range: RequestedRange =
+            serde_json::from_value(arguments).map_err(|_| AgentError::Upstream)?;
+        if range.start_at >= range.end_at {
+            return Err(AgentError::Upstream);
+        }
+        json!({"instance_id": instance.ok_or(AgentError::Denied)?, "start_at": range.start_at, "end_at": range.end_at, "limit": 20})
+    } else {
+        if !empty_arguments {
+            return Err(AgentError::Upstream);
+        }
+        match instance {
+            Some(instance_id) => json!({"instance_id": instance_id, "limit": 5}),
+            None => json!({}),
+        }
+    };
+    trace(AgentTrace::Invoke {
+        module: provider.module(),
+        capability: function.id,
+        from_agent: true,
+    });
+    let output = turn
+        .service
+        .invoke_connector_function(turn.tenant, *provider, function.id, arguments)
+        .await;
+    if display {
+        return Ok(ToolReply::Display(output.map_or_else(
+            |_| "Vox could not read songs for that date range.".into(),
+            show_songs,
+        )));
+    }
+    Ok(ToolReply::Model(
+        output
+            .unwrap_or_else(|_| json!({"error":"connector_function_unavailable"}))
+            .to_string(),
+    ))
+}
+
+fn show_songs(page: Value) -> String {
+    let songs: Vec<_> = page["records"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|record| {
+            let song = &record["data"];
+            let time: DateTime<Utc> = song["played_at"].as_str()?.parse().ok()?;
+            let title = song["title"].as_str()?;
+            let artists = song["artists"]
+                .as_array()?
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            Some(format!(
+                "{} — {} · {} UTC",
+                title,
+                artists,
+                time.format("%Y-%m-%d %H:%M")
+            ))
+        })
+        .collect();
+    if songs.is_empty() {
+        return "Vox has no songs stored for that date range.".into();
+    }
+    let heading = if page["next_cursor"].is_string() {
+        "20 most recent songs in that range"
+    } else {
+        "Songs played in that range"
+    };
+    format!("{heading}\n\n{}", songs.join("\n"))
 }
 
 #[derive(Deserialize)]
@@ -274,12 +512,27 @@ mod tests {
             json!({ "choices": [{ "finish_reason": "stop", "message": { "role": "assistant", "content": "Time checked." } }] }),
         ]).await;
 
+        let mut trace = Vec::new();
         let reply = agent
-            .chat("What time is it?", &Rule::agent_dispatch())
+            .chat("What time is it?", &Rule::agent_dispatch(), None, |step| {
+                trace.push(step)
+            })
             .await
             .unwrap();
 
         assert_eq!(reply, "Time checked.");
+        assert_eq!(
+            trace,
+            [
+                AgentTrace::Discover,
+                AgentTrace::Invoke {
+                    module: "orchestrator",
+                    capability: "get_utc_time",
+                    from_agent: true,
+                }
+            ]
+        );
+        assert_eq!(capabilities("orchestrator")[0]["id"], TIME_TOOL);
         let model = model.lock().unwrap();
         assert_eq!(model.requests.len(), 2);
         assert_eq!(model.requests[0]["tools"].as_array().unwrap().len(), 1);
@@ -298,11 +551,274 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires the isolated database created by deploy/verify.sh"]
+    async fn agent_uses_only_the_selected_accounts_projection_and_traces_the_named_function() {
+        use sea_orm::ConnectionTrait;
+        use vox_connections::{SourceOrder, Storage, Upsert, providers::github};
+
+        let tenant = Uuid::new_v4();
+        let storage = crate::StorageHost::connect(
+            &env::var("VOX_TEST_ADMIN_URL").unwrap(),
+            &env::var("VOX_TEST_RUNTIME_URL").unwrap(),
+        )
+        .await
+        .unwrap();
+        storage.provision(&github::manifest()).await.unwrap();
+        let scope = storage
+            .grant(tenant, "github", &[Grant::read_write("activity")])
+            .await
+            .unwrap();
+        let instance = scope.instance_id();
+        storage.admin.execute(crate::stmt(
+            "INSERT INTO vox_connectors.accounts (instance_id, tenant_id, provider, account_id, credentials) VALUES ($1,$2,'github','fixture',$3)",
+            [instance.into(), tenant.into(), Vec::<u8>::new().into()],
+        )).await.unwrap();
+        let fence = scope.begin_sync().await.unwrap();
+        scope.upsert("activity", Upsert {
+            schema_version: 1,
+            provider_key: "fixture".into(),
+            order: SourceOrder::Fence(fence),
+            data: json!({"title":"Fix the build", "occurred_at":"2026-12-07T12:00:00Z", "kind":"commit", "repository":"private/repo", "url":"https://github.com/private/repo", "additions":"2", "deletions":"1", "commit_sha":"abc"}).as_object().unwrap().clone(),
+        }).await.unwrap();
+        let service = Arc::new(
+            ConnectionService::new(storage, &[0; 32], None, None)
+                .unwrap()
+                .with_activity_providers(github::Client::new().unwrap(), None),
+        );
+        assert!(
+            ConnectorTurn::new(&service, Uuid::new_v4(), Some(instance))
+                .await
+                .is_err()
+        );
+        let unshared = ConnectorTurn::new(&service, tenant, None).await.unwrap();
+        assert_eq!(
+            unshared
+                .tools
+                .iter()
+                .map(|(_, function, _)| function.id)
+                .collect::<Vec<_>>(),
+            ["check_repository_sync"]
+        );
+
+        let shared = ConnectorTurn::new(&service, tenant, Some(instance))
+            .await
+            .unwrap();
+        let (agent, model, server) = mock_model([
+            tool_request("format_repository_activity", "{}"),
+            json!({"choices":[{"finish_reason":"stop", "message":{"role":"assistant", "content":"I found a recent commit."}}]}),
+        ]).await;
+        let mut trace = Vec::new();
+        agent
+            .chat(
+                "What did I work on?",
+                &Rule::agent_dispatch(),
+                Some(&shared),
+                |step| trace.push(step),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            trace,
+            [
+                AgentTrace::Discover,
+                AgentTrace::Invoke {
+                    module: "github",
+                    capability: "format_repository_activity",
+                    from_agent: true
+                }
+            ]
+        );
+        let requests = &model.lock().unwrap().requests;
+        let tool = requests[1]["messages"].as_array().unwrap().last().unwrap();
+        let result: Value = serde_json::from_str(tool["content"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            result["records"],
+            json!([{"title":"Fix the build", "occurred_at":"2026-12-07T12:00:00Z"}])
+        );
+        assert!(!result.to_string().contains("private/repo"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the isolated database created by deploy/verify.sh"]
+    async fn selected_spotify_date_range_is_displayed_without_a_followup_model_request() {
+        use sea_orm::ConnectionTrait;
+        use vox_connections::{SourceOrder, Storage, Upsert, providers::spotify};
+
+        let tenant = Uuid::new_v4();
+        let storage = crate::StorageHost::connect(
+            &env::var("VOX_TEST_ADMIN_URL").unwrap(),
+            &env::var("VOX_TEST_RUNTIME_URL").unwrap(),
+        )
+        .await
+        .unwrap();
+        storage.provision(&spotify::manifest()).await.unwrap();
+        crate::timeline::Timeline::initialize(&storage)
+            .await
+            .unwrap();
+        let scope = storage
+            .grant(tenant, "spotify", &[Grant::read_write("playback")])
+            .await
+            .unwrap();
+        let instance = scope.instance_id();
+        storage.admin.execute(crate::stmt(
+            "INSERT INTO vox_connectors.accounts (instance_id, tenant_id, provider, account_id, credentials) VALUES ($1,$2,'spotify','fixture',$3)",
+            [instance.into(), tenant.into(), Vec::<u8>::new().into()],
+        )).await.unwrap();
+        let fence = scope.begin_sync().await.unwrap();
+        for (id, title, played_at) in [
+            ("a", "First song", "2026-12-07T00:00:00Z"),
+            ("b", "Second song", "2026-12-07T23:59:00Z"),
+            ("c", "Outside range", "2026-12-08T00:00:00Z"),
+        ] {
+            scope.upsert("playback", Upsert {
+                schema_version: 1,
+                provider_key: id.into(),
+                order: SourceOrder::Fence(fence),
+                data: json!({"track_id":id,"title":title,"played_at":played_at,"artists":["Example artist"],"spotify_url":format!("https://open.spotify.com/track/{id}")}).as_object().unwrap().clone(),
+            }).await.unwrap();
+        }
+        let service = Arc::new(
+            ConnectionService::new(
+                storage,
+                &[0; 32],
+                Some(spotify::Client::new("fixture", "http://127.0.0.1/callback").unwrap()),
+                None,
+            )
+            .unwrap(),
+        );
+        let range = json!({"start_at":"2026-12-07T00:00:00Z", "end_at":"2026-12-08T00:00:00Z"});
+        let mut query = range.clone();
+        query["instance_id"] = instance.to_string().into();
+        query["limit"] = 1.into();
+        let first = service
+            .invoke_connector_function(tenant, Provider::Spotify, "get_songs_played", query.clone())
+            .await
+            .unwrap();
+        assert_eq!(first["records"][0]["data"]["title"], "Second song");
+        query["cursor"] = first["next_cursor"].clone();
+        let second = service
+            .invoke_connector_function(tenant, Provider::Spotify, "get_songs_played", query.clone())
+            .await
+            .unwrap();
+        assert_eq!(second["records"][0]["data"]["title"], "First song");
+        assert!(second["next_cursor"].is_null());
+        assert!(
+            service
+                .invoke_connector_function(
+                    Uuid::new_v4(),
+                    Provider::Spotify,
+                    "get_songs_played",
+                    query
+                )
+                .await
+                .is_err()
+        );
+
+        let links = service.module_links();
+        links.create(tenant, serde_json::from_value(json!({"source":{"module":"spotify","instance_id":instance,"export":"activity"},"target_module":"timeline","input":"activity"})).unwrap()).await.unwrap();
+        links.deliver().await.unwrap();
+        let mut timeline_query = range.clone();
+        timeline_query["source"] = "spotify".into();
+        let entries = service
+            .timeline()
+            .query(
+                tenant,
+                serde_json::from_value(timeline_query).unwrap(),
+                &links.timeline_inputs(tenant).await.unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(entries["events"].as_array().unwrap().len(), 2);
+
+        let unselected = ConnectorTurn::new(&service, tenant, None).await.unwrap();
+        assert!(
+            unselected
+                .tools
+                .iter()
+                .all(|(_, function, _)| function.id != "get_songs_played")
+        );
+        let selected = ConnectorTurn::new(&service, tenant, Some(instance))
+            .await
+            .unwrap();
+        let (agent, model, server) =
+            mock_model([tool_request("get_songs_played", &range.to_string())]).await;
+        let mut trace = Vec::new();
+        let reply = agent
+            .chat(
+                "What did I listen to on December 7 UTC?",
+                &Rule::agent_dispatch(),
+                Some(&selected),
+                |step| trace.push(step),
+            )
+            .await
+            .unwrap();
+        assert!(
+            reply.contains("First song")
+                && reply.contains("Second song")
+                && !reply.contains("Outside range")
+        );
+        assert_eq!(model.lock().unwrap().requests.len(), 1);
+        assert_eq!(
+            trace,
+            [
+                AgentTrace::Discover,
+                AgentTrace::Invoke {
+                    module: "spotify",
+                    capability: "get_songs_played",
+                    from_agent: true
+                }
+            ]
+        );
+        service
+            .save_connector_contract(
+                tenant,
+                Provider::Spotify,
+                crate::connections::ConnectorContract {
+                    orchestrator: vec![],
+                    sync_to_database: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            service.start_sync(tenant, instance).await,
+            Err(crate::connections::ConnectionError::Storage(
+                vox_connections::StorageError::Denied
+            ))
+        ));
+        assert!(
+            ConnectorTurn::new(&service, tenant, Some(instance))
+                .await
+                .is_err()
+        );
+        let (blocked_agent, _, blocked_server) =
+            mock_model([tool_request("get_songs_played", &range.to_string())]).await;
+        assert!(matches!(
+            blocked_agent
+                .chat(
+                    "What did I play?",
+                    &Rule::agent_dispatch(),
+                    Some(&selected),
+                    |_| {},
+                )
+                .await,
+            Err(AgentError::Denied)
+        ));
+        blocked_server.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn denies_other_rules_before_contacting_the_model() {
         let (agent, model, server) = mock_model([]).await;
         let rule = Grant::read_write("playback").rule();
         assert!(matches!(
-            agent.chat("What time is it?", &rule).await,
+            agent
+                .chat("What time is it?", &rule, None, |_| panic!(
+                    "unauthorized trace"
+                ))
+                .await,
             Err(AgentError::Denied)
         ));
         assert!(model.lock().unwrap().requests.is_empty());
@@ -317,7 +833,14 @@ mod tests {
         ] {
             let (agent, model, server) = mock_model([tool_request(name, args)]).await;
             assert!(matches!(
-                agent.chat("Run a tool", &Rule::agent_dispatch()).await,
+                agent
+                    .chat(
+                        "Run a tool",
+                        &Rule::agent_dispatch(),
+                        None,
+                        |step| assert_eq!(step, AgentTrace::Discover)
+                    )
+                    .await,
                 Err(AgentError::Upstream)
             ));
             assert_eq!(model.lock().unwrap().requests.len(), 1);
@@ -333,7 +856,9 @@ mod tests {
         .await;
 
         assert!(matches!(
-            agent.chat("Run a tool", &Rule::agent_dispatch()).await,
+            agent
+                .chat("Run a tool", &Rule::agent_dispatch(), None, |_| {})
+                .await,
             Err(AgentError::ToolLimit)
         ));
         assert_eq!(model.lock().unwrap().requests.len(), MAX_TOOL_ROUNDS + 1);

@@ -15,6 +15,26 @@ pub enum Activity {
         count: u32,
     },
     ConnectorStatus,
+    AgentTrace {
+        #[serde(flatten)]
+        step: AgentTrace,
+    },
+    ConnectorEvent {
+        module: &'static str,
+        capability: &'static str,
+        listener: Option<&'static str>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum AgentTrace {
+    Discover,
+    Invoke {
+        module: &'static str,
+        capability: &'static str,
+        from_agent: bool,
+    },
 }
 
 #[derive(Clone, Debug)]

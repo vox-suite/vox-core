@@ -6,7 +6,10 @@ use axum::{
 };
 use serde_json::Value;
 use uuid::Uuid;
-use vox_core::timeline::{CreateEvent, DaysQuery, Query, UpdateEvent};
+use vox_core::{
+    activity::AgentTrace,
+    timeline::{self, CreateEvent, DaysQuery, Query, UpdateEvent},
+};
 
 use super::{ApiError, AppState, Tenant};
 
@@ -38,13 +41,13 @@ async fn query(
     Json(input): Json<Query>,
 ) -> Result<Json<Value>, ApiError> {
     let links = state.service.module_links().timeline_inputs(tenant).await?;
-    Ok(Json(
-        state
-            .service
-            .timeline()
-            .query(tenant, input, &links)
-            .await?,
-    ))
+    let result = state
+        .service
+        .timeline()
+        .query(tenant, input, &links)
+        .await?;
+    log_call(&state, tenant, timeline::FETCH_ENTRIES);
+    Ok(Json(result))
 }
 
 async fn days(
@@ -78,10 +81,9 @@ async fn create(
     Tenant(tenant): Tenant,
     Json(input): Json<CreateEvent>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    Ok((
-        StatusCode::CREATED,
-        Json(state.service.timeline().create(tenant, input).await?),
-    ))
+    let entry = state.service.timeline().create(tenant, input).await?;
+    log_call(&state, tenant, timeline::CREATE_ENTRY);
+    Ok((StatusCode::CREATED, Json(entry)))
 }
 
 async fn update(
@@ -91,7 +93,19 @@ async fn update(
     Json(input): Json<UpdateEvent>,
 ) -> Result<StatusCode, ApiError> {
     state.service.timeline().update(tenant, id, input).await?;
+    log_call(&state, tenant, timeline::UPDATE_ENTRY);
     Ok(StatusCode::NO_CONTENT)
+}
+
+fn log_call(state: &AppState, tenant: Uuid, capability: &'static str) {
+    state.service.publish_agent_trace(
+        tenant,
+        AgentTrace::Invoke {
+            module: timeline::MODULE,
+            capability,
+            from_agent: false,
+        },
+    );
 }
 
 async fn delete(

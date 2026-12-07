@@ -71,6 +71,7 @@ async fn activity_socket_routes_committed_writes_only_to_the_owning_tenant() {
         auth_key: "fixture".into(),
         auth_client: reqwest::Client::new(),
     };
+    let projection_worker = Arc::clone(&state.service);
     let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bind = server.local_addr().unwrap();
     let address = format!("ws://{bind}/v1/canvas/activity");
@@ -85,16 +86,62 @@ async fn activity_socket_routes_committed_writes_only_to_the_owning_tenant() {
     );
     let observer_topology: serde_json::Value =
         topology("observer").await.unwrap().json().await.unwrap();
-    let observer_edges = observer_topology["edges"].as_array().unwrap();
+    let observer_edges: Vec<_> = observer_topology["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|edge| edge["kind"] == "storage")
+        .collect();
     assert_eq!(observer_edges.len(), 1);
     assert_eq!(observer_edges[0]["from"], "timeline");
     let owner_topology: serde_json::Value = topology("writer").await.unwrap().json().await.unwrap();
     assert_eq!(owner_topology["coverage"], "partial");
-    let edges = owner_topology["edges"].as_array().unwrap();
+    let edges: Vec<_> = owner_topology["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|edge| edge["kind"] == "storage")
+        .collect();
     assert_eq!(edges.len(), connectors.len() + 1);
     let spotify_edge = edges.iter().find(|edge| edge["from"] == "spotify").unwrap();
     assert_eq!(spotify_edge["operations"], json!(["read", "write"]));
     assert_eq!(spotify_edge["resource"], "playback");
+    let contract_url = format!("http://{bind}/v1/connector-accounts/spotify/contract");
+    let update_contract = |tools: serde_json::Value, sync: bool| {
+        client
+            .post(&contract_url)
+            .bearer_auth("writer")
+            .json(&json!({"orchestrator": tools, "sync_to_database": sync}))
+            .send()
+    };
+    assert_eq!(
+        update_contract(json!(["sync_songs_played"]), true)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        update_contract(json!([]), false).await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    let spotify_contract = |graph: serde_json::Value| {
+        graph["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|module| module["id"] == "spotify")
+            .unwrap()["contract"]
+            .clone()
+    };
+    assert_eq!(
+        spotify_contract(topology("writer").await.unwrap().json().await.unwrap()),
+        json!({"orchestrator": [], "sync_to_database": false})
+    );
+    assert_eq!(
+        spotify_contract(topology("observer").await.unwrap().json().await.unwrap()),
+        json!({"orchestrator": ["get_songs_played"], "sync_to_database": true})
+    );
     let chat_route = format!("http://{bind}/v1/connector-accounts/agent/chat");
     assert_eq!(
         client
@@ -137,12 +184,18 @@ async fn activity_socket_routes_committed_writes_only_to_the_owning_tenant() {
         };
         assert!(scope.upsert(&resource, write()).await.unwrap().changed);
         assert!(!scope.upsert(&resource, write()).await.unwrap().changed);
-        let frame = timeout(Duration::from_secs(3), owner.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        let message: serde_json::Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        let message: serde_json::Value = timeout(Duration::from_secs(3), async {
+            loop {
+                let frame = owner.next().await.unwrap().unwrap();
+                let message: serde_json::Value =
+                    serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                if message["type"] == "canvas_activity" && message["from"] == module {
+                    break message;
+                }
+            }
+        })
+        .await
+        .unwrap();
         assert_eq!(message["type"], "canvas_activity");
         assert_eq!(message["from"], module);
         assert_eq!(message["to"], "database");
@@ -151,6 +204,101 @@ async fn activity_socket_routes_committed_writes_only_to_the_owning_tenant() {
         assert!(edges.iter().any(|edge| edge["id"] == message["edge_id"]));
         assert_eq!(message["count"], 1);
         assert!(message.get("tenant").is_none());
+
+        if module == spotify::MODULE {
+            let playback_event = |listener: serde_json::Value| {
+                json!({
+                    "type": "connector_event",
+                    "module": "spotify",
+                    "capability": "emit_songs_played_event",
+                    "listener": listener,
+                })
+            };
+            let frame = timeout(Duration::from_secs(3), owner.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(frame.to_text().unwrap()).unwrap(),
+                playback_event(json!(null)),
+            );
+
+            let api = format!("http://{bind}/v1/connector-accounts");
+            let timeline = || {
+                client
+                    .post(format!("{api}/timeline/events/query"))
+                    .bearer_auth("writer")
+                    .json(&json!({"source":"spotify"}))
+                    .send()
+            };
+            let before: serde_json::Value = timeline()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(before["events"], json!([]));
+            client.post(format!("{api}/module-links"))
+                .bearer_auth("writer")
+                .json(&json!({
+                    "source": {"module":"spotify", "instance_id":scope.instance_id(), "export":"activity"},
+                    "target_module":"timeline", "input":"activity",
+                }))
+                .send().await.unwrap().error_for_status().unwrap();
+            let graph: serde_json::Value = topology("writer").await.unwrap().json().await.unwrap();
+            assert!(graph["edges"].as_array().unwrap().iter().any(|edge| {
+                edge["from"] == "spotify"
+                    && edge["to"] == "timeline"
+                    && edge["kind"] == "event_delivery"
+                    && edge["source_capability"] == "emit_songs_played_event"
+                    && edge["operations"] == json!(["publish"])
+            }));
+            let saved = scope
+                .upsert(
+                    &resource,
+                    Upsert {
+                        provider_key: "another-play".into(),
+                        ..write()
+                    },
+                )
+                .await
+                .unwrap();
+            tokio::spawn(Arc::clone(&projection_worker).poll_module_links());
+            timeout(Duration::from_secs(8), async {
+                let emitted = playback_event(json!(null));
+                let delivered = playback_event(json!("timeline"));
+                let mut saw_emit = false;
+                loop {
+                    let frame = owner.next().await.unwrap().unwrap();
+                    let message: serde_json::Value =
+                        serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                    saw_emit |= message == emitted;
+                    if message == delivered {
+                        let response: serde_json::Value = timeline()
+                            .await
+                            .unwrap()
+                            .error_for_status()
+                            .unwrap()
+                            .json()
+                            .await
+                            .unwrap();
+                        if response["events"].as_array().unwrap().iter().any(|entry| {
+                            entry["evidence"][0]["source_record_id"]
+                                == saved.receipt.source.record_id.to_string()
+                        }) {
+                            assert!(saw_emit);
+                            assert_eq!(response["events"].as_array().unwrap().len(), 2);
+                            break;
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        }
     }
     let takeout = json!([{
         "products": ["YouTube"],
@@ -161,18 +309,35 @@ async fn activity_socket_routes_committed_writes_only_to_the_owning_tenant() {
     .to_string();
     let csv =
         "Activity ID,Activity Name,Activity Date,Activity Type\n1,Walk,2025-01-02T04:30:00Z,Walk\n";
-    for (provider, contents) in [("youtube", takeout.as_str()), ("strava", csv)] {
-        let endpoint = format!("http://{bind}/v1/connector-accounts/{provider}/import");
+    for (provider, contents, import, read, project) in [
+        (
+            "youtube",
+            takeout.as_str(),
+            "import_youtube_takeout",
+            "get_videos_watched",
+            "format_watch_history",
+        ),
+        (
+            "strava",
+            csv,
+            "import_strava_workouts",
+            "get_recorded_workouts",
+            "format_training_timeline",
+        ),
+    ] {
+        let named_url = |function: &str| {
+            format!("http://{bind}/v1/connector-accounts/{provider}/functions/{function}")
+        };
         assert_eq!(
             client
-                .post(&endpoint)
+                .post(named_url(import))
                 .bearer_auth("writer")
                 .json(&json!({"contents": contents}))
                 .send()
                 .await
                 .unwrap()
                 .status(),
-            StatusCode::ACCEPTED
+            StatusCode::OK
         );
         let frame = timeout(Duration::from_secs(5), async {
             loop {
@@ -190,7 +355,7 @@ async fn activity_socket_routes_committed_writes_only_to_the_owning_tenant() {
         assert_eq!(frame["to"], "database");
         assert_eq!(frame["count"], 1);
         let account_route = format!("http://{bind}/v1/connector-accounts");
-        timeout(Duration::from_secs(5), async {
+        let instance = timeout(Duration::from_secs(5), async {
             loop {
                 let data: serde_json::Value = client
                     .get(&account_route)
@@ -209,7 +374,7 @@ async fn activity_socket_routes_committed_writes_only_to_the_owning_tenant() {
                     .unwrap();
                 if account["sync_state"] == "succeeded" {
                     assert_eq!(account["sync_counts"]["changed"], 1);
-                    break;
+                    break account["instance_id"].clone();
                 }
                 assert_ne!(account["sync_state"], "failed");
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -217,6 +382,55 @@ async fn activity_socket_routes_committed_writes_only_to_the_owning_tenant() {
         })
         .await
         .unwrap();
+
+        let request = |token: &str, function: &str| {
+            client
+                .post(named_url(function))
+                .bearer_auth(token)
+                .json(&json!({"instance_id":instance}))
+        };
+        assert_eq!(
+            request("observer", read).send().await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+        let page: serde_json::Value = request("writer", read)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(page["records"].as_array().unwrap().len(), 1);
+        assert!(page["records"][0]["data"]["title"].is_string());
+        let projection: serde_json::Value = request("writer", project)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(projection["schema"], vox_connections::ACTIVITY_SCHEMA);
+        assert_eq!(projection["records"][0].as_object().unwrap().len(), 2);
+        let trace = timeout(Duration::from_secs(2), async {
+            loop {
+                let frame = owner.next().await.unwrap().unwrap();
+                let value: serde_json::Value =
+                    serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                if value["type"] == "agent_trace" && value["capability"] == project {
+                    break value;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            trace,
+            json!({"type":"agent_trace", "phase":"invoke", "module":provider, "capability":project, "from_agent":false})
+        );
     }
     // Final status frames may follow the record event and never count as edge pulses.
     assert!(

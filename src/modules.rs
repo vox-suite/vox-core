@@ -133,6 +133,22 @@ pub fn module_catalog(
             }
             let mut value = serde_json::to_value(spec).expect("module catalog is serializable");
             value["available"] = enabled(spec).into();
+            value["capabilities"] = if let Some(provider) = Provider::for_module(&spec.id) {
+                if enabled(spec) {
+                    edges.push(TopologyEdge::module_functions(provider.module()));
+                }
+                serde_json::to_value(provider.functions())
+                    .expect("connector functions are serializable")
+            } else if spec.id == crate::timeline::MODULE {
+                edges.push(TopologyEdge::module_functions(crate::timeline::MODULE));
+                crate::timeline::capabilities()
+            } else {
+                crate::agent::capabilities(&spec.id).into()
+            };
+            if spec.id == "spotify" {
+                value["resources"][0]["label"] = "Songs played".into();
+                value["resources"][0]["icon"] = "database".into();
+            }
             value["instance_id"] = if spec.id == crate::timeline::MODULE {
                 timeline_instance.to_string().into()
             } else {

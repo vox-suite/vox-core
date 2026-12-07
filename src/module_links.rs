@@ -145,17 +145,36 @@ impl ModuleLinks<'_> {
     pub fn edges(links: &[ModuleLink]) -> Vec<TopologyEdge> {
         links
             .iter()
-            .filter_map(|link| {
-                let (export, input, binding) = link.request.contract().ok()?;
-                Some(TopologyEdge::projection(
+            .flat_map(|link| {
+                let Ok((export, input, binding)) = link.request.contract() else {
+                    return [None, None];
+                };
+                let read = TopologyEdge::source_read(
                     link.id,
                     link.request.source.module.clone(),
                     binding.module,
                     link.request.source.instance_id,
                     export,
                     input,
-                ))
+                );
+                let delivery = crate::connections::connector_event(
+                    &link.request.source.module,
+                    &export.resource,
+                    Some(export.id),
+                )
+                .map(|(module, capability)| {
+                    TopologyEdge::event_delivery(
+                        link.id,
+                        binding.module,
+                        link.request.source.instance_id,
+                        module,
+                        capability,
+                        &export.resource,
+                    )
+                });
+                [Some(read), delivery]
             })
+            .flatten()
             .collect()
     }
 
@@ -334,6 +353,20 @@ impl ModuleLinks<'_> {
         )
         .await?;
         authorization.commit().await.map_err(backend)?;
+        if let Some((module, capability)) = crate::connections::connector_event(
+            &link.request.source.module,
+            &resource,
+            Some(export.id),
+        ) {
+            self.0.activity.publish(
+                tenant,
+                crate::activity::Activity::ConnectorEvent {
+                    module,
+                    capability,
+                    listener: Some(receiver.module),
+                },
+            );
+        }
         Ok(())
     }
 }

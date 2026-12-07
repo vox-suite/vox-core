@@ -16,7 +16,8 @@ use vox_connections::providers::{
 };
 use vox_core::{
     StorageHost,
-    agent::{Agent, AgentError},
+    activity::AgentTrace,
+    agent::{Agent, AgentError, ConnectorTurn},
     connections::{ConnectionError, ConnectionService, OAuthLink, Provider},
     policy::Rule,
 };
@@ -132,6 +133,7 @@ impl From<ConnectionError> for ApiError {
             }
             ConnectionError::SetupExpired => Self(StatusCode::CONFLICT, "setup_expired"),
             ConnectionError::SyncRunning => Self(StatusCode::CONFLICT, "sync_running"),
+            ConnectionError::Storage(error) => error.into(),
             ConnectionError::Provider(ProviderError::Authorization) => {
                 Self(StatusCode::BAD_REQUEST, "invalid_authorization")
             }
@@ -165,14 +167,47 @@ async fn topology(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let timeline_instance = state.service.timeline_instance(tenant).await?;
     let providers = state.service.provider_availability();
-    let (modules, mut edges) =
+    let (mut modules, mut edges) =
         vox_core::module_catalog(providers, state.agent.is_some(), timeline_instance);
-    edges.extend(state.service.storage_edges(tenant).await?);
+    let contracts = state.service.connector_contracts(tenant).await?;
+    for module in &mut modules {
+        if let Some(provider) = Provider::ALL
+            .into_iter()
+            .find(|p| module["id"] == p.module())
+        {
+            let contract = contracts
+                .get(provider.module())
+                .cloned()
+                .unwrap_or_else(|| vox_core::connections::ConnectorContract::defaults(provider));
+            module["contract"] = json!(contract);
+        }
+    }
+    edges.retain(|edge| edge.allowed_by_contract(&contracts));
+    let storage = state.service.storage_edges(tenant).await?;
+    edges.extend(
+        storage
+            .iter()
+            .filter_map(|edge| edge.sync_contract_edge(&contracts)),
+    );
+    edges.extend(storage);
     let links = state.service.module_links().list(tenant).await?;
     edges.extend(vox_core::module_links::ModuleLinks::edges(&links));
     Ok(Json(
         json!({ "coverage": "partial", "modules": modules, "edges": edges }),
     ))
+}
+
+async fn save_connector_contract(
+    State(state): State<AppState>,
+    Tenant(tenant): Tenant,
+    Path(provider): Path<Provider>,
+    Json(contract): Json<vox_core::connections::ConnectorContract>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .service
+        .save_connector_contract(tenant, provider, contract)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_module_links(
@@ -205,19 +240,28 @@ async fn delete_module_link(
 #[derive(Deserialize)]
 struct ChatInput {
     message: String,
+    activity_source: Option<Uuid>,
 }
 
 async fn agent_chat(
     State(state): State<AppState>,
-    Tenant(_tenant): Tenant,
+    Tenant(tenant): Tenant,
     Json(input): Json<ChatInput>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let agent = state.agent.as_ref().ok_or(ApiError(
         StatusCode::SERVICE_UNAVAILABLE,
         "agent_unavailable",
     ))?;
+    let connectors = ConnectorTurn::new(&state.service, tenant, input.activity_source).await?;
     let reply = agent
-        .chat(&input.message, &Rule::agent_dispatch())
+        .chat(
+            &input.message,
+            &Rule::agent_dispatch(),
+            Some(&connectors),
+            |step| {
+                state.service.publish_agent_trace(tenant, step);
+            },
+        )
         .await
         .map_err(|err| match err {
             AgentError::InvalidMessage => ApiError(StatusCode::BAD_REQUEST, "invalid_message"),
@@ -228,6 +272,32 @@ async fn agent_chat(
             }
         })?;
     Ok(Json(json!({ "reply": reply })))
+}
+
+async fn invoke_connector_function(
+    State(state): State<AppState>,
+    Tenant(tenant): Tenant,
+    Path((provider, function_id)): Path<(Provider, String)>,
+    Json(arguments): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let function = provider
+        .functions()
+        .into_iter()
+        .find(|function| function.id == function_id)
+        .ok_or(ConnectionError::NotFound)?;
+    let result = state
+        .service
+        .invoke_connector_function(tenant, provider, function.id, arguments)
+        .await?;
+    state.service.publish_agent_trace(
+        tenant,
+        AgentTrace::Invoke {
+            module: provider.module(),
+            capability: function.id,
+            from_agent: false,
+        },
+    );
+    Ok(Json(result))
 }
 
 async fn oauth_start(
@@ -425,6 +495,10 @@ fn app(state: AppState) -> Router {
         .route("/health/ready", get(ready))
         .route("/v1/connector-accounts", get(accounts))
         .route("/v1/connector-accounts/topology", get(topology))
+        .route(
+            "/v1/connector-accounts/{provider}/contract",
+            post(save_connector_contract),
+        )
         .route("/v1/connector-accounts/agent/chat", post(agent_chat))
         .route(
             "/v1/connector-accounts/module-links",
@@ -460,6 +534,10 @@ fn app(state: AppState) -> Router {
         .route(
             "/v1/connector-accounts/{provider}/import",
             post(import_file).layer(DefaultBodyLimit::max(48 * 1024 * 1024)),
+        )
+        .route(
+            "/v1/connector-accounts/{provider}/functions/{function}",
+            post(invoke_connector_function).layer(DefaultBodyLimit::max(48 * 1024 * 1024)),
         )
         .layer(middleware::map_response(no_store))
         .with_state(state)

@@ -127,7 +127,10 @@ async fn timeline_projection_depends_on_a_live_owned_export_link() {
     let link_id = link["id"].as_str().unwrap();
     let graph = read(get("/topology", "writer").send().await.unwrap()).await;
     assert!(graph["edges"].as_array().unwrap().iter().any(|edge| {
-        edge["id"] == link_id && edge["from"] == "strava" && edge["to"] == "timeline"
+        edge["id"] == link_id
+            && edge["from"] == "timeline"
+            && edge["to"] == "strava"
+            && edge["operations"] == json!(["read"])
     }));
     timeout(Duration::from_secs(10), async {
         loop {
@@ -142,6 +145,18 @@ async fn timeline_projection_depends_on_a_live_owned_export_link() {
     .unwrap();
     assert_eq!(
         read(entries("observer").send().await.unwrap()).await["events"],
+        json!([])
+    );
+    let scoped_entries = |source| {
+        client.post(format!("{base}/timeline/events/query"))
+        .bearer_auth("writer").json(&json!({"source":source,"start_at":"2025-01-02T00:00:00Z","end_at":"2025-01-03T00:00:00Z"}))
+    };
+    assert_eq!(
+        read(scoped_entries("strava").send().await.unwrap()).await["events"][0]["event"]["title"],
+        "Fixture walk"
+    );
+    assert_eq!(
+        read(scoped_entries("spotify").send().await.unwrap()).await["events"],
         json!([])
     );
 

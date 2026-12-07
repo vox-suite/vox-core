@@ -17,14 +17,37 @@ Add a Rust ModuleSpec alongside the implementation. A connector can use ModuleSp
 
 The provider declarations in Vox Connections cover Spotify, PlayStation, Steam, GitHub, DevRev, Google Calendar, Gmail, YouTube, and Strava. Gmail has credential and sync capabilities and deliberately declares zero activity exports. Setup metadata drives Desktop's OAuth, credential, archive import, and repository-selection controls. The provider clients still own OAuth and API transport details.
 
+Core registers each connector's data functions alongside its provider adapter. A function declares a stable ID, a display name, an icon key, its operation, versioned input and output schemas, and model access. Connections uses the catalog to show owned tables and callable functions as separate icons. Existing export IDs remain stable for saved module links. A named format function reuses the same mapping when it reads records on demand.
+
+The signed-in caller can invoke a registered function at `POST /v1/connector-accounts/{provider}/functions/{function}`. Core resolves the account against the authenticated tenant and the selected provider. Read and format functions use scoped storage. Sync and archive import write through the existing connector jobs. The agent discovers operational sync status for linked accounts and can use GitHub's activity projection when a user selects an account for that message. When a user selects Spotify, the agent can request an inclusive start and exclusive end for Get songs. Core renders the results directly in Vox. The live trace events contain only the registered module and function IDs and the caller path.
+
 ## Connect modules
+
+### Vox Module Contract
+
+Open a connector on the Connections canvas to edit its contract. Core stores the JSON in `vox_connectors.module_contracts` for the signed-in tenant and the connector's stable module ID. Existing installs use the installed module defaults until a contract is saved. For Spotify those defaults are:
+
+```json
+{
+  "orchestrator": ["get_songs_played"],
+  "sync_to_database": true
+}
+```
+
+Core validates function IDs against the installed module's agent allowlist. It checks saved permissions during tool discovery and again before invocation. Spotify reads also require an explicitly selected, linked account. Turning off database sync stops new sync jobs from starting. Jobs already claimed can finish, and storage still checks each write against its resource grant.
+
+Event subscriptions are account-specific. Use the subscriber controls in the connector inspector to connect an account's export to a compatible receiver input. Core stores each subscription in `vox_storage.module_links` and checks the active link and source grant during delivery. A subscription exposes only the event's declared data. The topology response combines the installed declarations, saved contract, storage grants, and active subscriptions to draw the canvas.
 
 A relationship names the authenticated tenant's source instance, an export, and a target input. Core compares the schema versions and checks the active source Read grant before persisting the link. It rejects a missing receiver, incompatible schemas, and another tenant's instance. Adding a new source implementing the existing activity schema leaves Timeline and Desktop code untouched. Register a receiver for a new consumer. One consumer instance can accept multiple explicitly authorized sources.
 
 Connector sync owns writes to the connector's records. Projection delivery resolves committed change references through the scoped source read. A receiver gets only the declared fields and receipt metadata. It writes through its own scope. Timeline can delete its own projection while the connector's original remains governed by the connector grant. Existing module links backfill committed records through the same durable delivery queue. Each subsequent record write enqueues deliveries in its transaction. A retry keeps the link, source record, and revision, so it can be applied idempotently. Timeline hides projections whose source link or read grant is no longer effective.
 
+Spotify exposes three capabilities on Connections. **Sync songs** writes playback records to Spotify’s Songs played table. **Get songs** reads that table for the agent’s requested date range. **Emit songs played event** runs when a playback change commits. The record and its durable change reference commit together. For each linked account, Timeline consumes the change, reads the allowed fields, and writes a Timeline entry with a reference to the Spotify record. The canvas shows the scoped read grant and the event route from Spotify’s emitter to Timeline.
+
+Timeline registers Create timeline entry, Update timeline entry, and Fetch timeline entries. Fetch accepts a time range and an optional source module ID. Omit the source to include all visible entries, or pass `timeline` for user-created entries.
+
 ## Agent and UI boundaries
 
-Agent, Orchestrator, and Model declare their own Invoke relationships. The configured Orchestrator offers registered tools and checks permissions before executing one. A connector export or a UI slot contributes no model-input permission. The greenfield model runtime has no connector-data tool. Legacy-auth Timeline uses the legacy origin. Existing legacy history requires a separate migration to appear in greenfield Timeline.
+Agent, Orchestrator, and Model declare their own Invoke relationships. The configured Orchestrator offers registered tools and checks permissions before executing one. A connector function’s model access is declared in the function registry. Legacy-auth Timeline uses the legacy origin. Existing legacy history requires a separate migration to appear in greenfield Timeline.
 
 Timeline declares summary and detail slots. The current connected activity exporters run headlessly. When a module contributes UI, a host renderer should claim a declared slot and enforce its capacity, while using the contributor's scoped output. An in-process Rust adapter is trusted code. A remotely distributed adapter or renderer needs isolation and an explicit capability transport before it can run with tenant data.

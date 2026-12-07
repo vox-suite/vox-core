@@ -1,8 +1,10 @@
 mod credentials;
 mod daily;
+mod functions;
 mod oauth_link;
 mod sync_status;
 
+pub use functions::{ConnectorContract, ConnectorFunction, FunctionOperation, ModelAccess};
 pub use sync_status::AccountStatus;
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -503,4 +505,21 @@ fn account_context(tenant: Uuid, instance: Uuid, provider: Provider) -> String {
         "vox-connectors/account/v1/{tenant}/{instance}/{}",
         provider.module()
     )
+}
+
+pub(crate) fn connector_event(
+    module: &str,
+    resource: &str,
+    export: Option<&str>,
+) -> Option<(&'static str, &'static str)> {
+    let provider = Provider::for_module(module)?;
+    provider
+        .functions()
+        .into_iter()
+        .find(|function| {
+            function.operation == FunctionOperation::Emit
+                && function.resource == Some(resource)
+                && export.is_none_or(|export| function.event_export == Some(export))
+        })
+        .map(|function| (provider.module(), function.id))
 }

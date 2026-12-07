@@ -15,6 +15,17 @@ use crate::{Grant, ScopedStorage, StorageHost, backend, column, stmt};
 pub const MODULE: &str = "timeline";
 pub const RESOURCE: &str = "events";
 pub const INPUT: &str = "activity";
+pub const CREATE_ENTRY: &str = "create_timeline_entry";
+pub const UPDATE_ENTRY: &str = "update_timeline_entry";
+pub const FETCH_ENTRIES: &str = "fetch_timeline_entries";
+
+pub(crate) fn capabilities() -> Value {
+    json!([
+        {"id": CREATE_ENTRY, "label": "Create timeline entry", "icon": "calendar-plus", "purpose": "Save a new user-owned Timeline entry.", "operation": "create", "input_schema": "timeline.create_entry.v1", "output_schema": "timeline.entry.v1"},
+        {"id": UPDATE_ENTRY, "label": "Update timeline entry", "icon": "pencil", "purpose": "Edit an existing user-owned Timeline entry.", "operation": "update", "input_schema": "timeline.update_entry.v1", "output_schema": "vox.empty.v1"},
+        {"id": FETCH_ENTRIES, "label": "Fetch timeline entries", "icon": "calendar-search", "purpose": "Fetch entries in a time range, with an optional source filter.", "operation": "read", "input_schema": "timeline.query.v1", "output_schema": "timeline.entry_page.v1"}
+    ])
+}
 pub const ACTIVITY_SCHEMA: &str = "timeline.activity.v1";
 const GROUP: Uuid = uuid!("2c37ca76-c143-4d7f-a5c2-5e0aef2771f5");
 const EVENT_TYPE: Uuid = uuid!("7bf861d1-5457-43e0-bc29-31c49700302a");
@@ -70,6 +81,7 @@ pub struct Timeline<'a>(&'a StorageHost);
 pub struct Query {
     pub start_at: Option<DateTime<Utc>>,
     pub end_at: Option<DateTime<Utc>>,
+    pub source: Option<String>,
     pub group_id: Option<Uuid>,
     pub group_value: Option<String>,
     pub event_type_id: Option<Uuid>,
@@ -286,6 +298,11 @@ impl<'a> Timeline<'a> {
         if let Some(start) = input.start_at {
             checked_times(start, input.end_at)?;
         }
+        if input.source.as_ref().is_some_and(|source| {
+            source != MODULE && crate::connections::Provider::for_module(source).is_none()
+        }) {
+            return Err(invalid("unknown Timeline source"));
+        }
         if !scope_filter(
             input.group_id,
             input.group_value.as_deref(),
@@ -317,12 +334,13 @@ impl<'a> Timeline<'a> {
                 AND (NOT $9::bool OR f_content_json::jsonb ? 'amount')
                 AND ($10::text IS NULL OR lower(f_content_json::jsonb ->> 'merchant') = lower($10))
                 AND ($11::text IS NULL OR lower(f_content_json::jsonb ->> 'category') = lower($11))
-                ORDER BY f_occurred_at DESC, id DESC LIMIT $12"),
+                AND ($12::text IS NULL OR COALESCE(f_source_module, 'timeline') = $12)
+                ORDER BY f_occurred_at DESC, id DESC LIMIT $13"),
             [
                 tenant.into(), scope.instance_id().into(), json!(allowed_links).into(),
                 input.start_at.into(), input.end_at.into(), before.into(), before_id.into(),
                 input.search.into(), input.spending_only.unwrap_or(false).into(), input.merchant.into(),
-                input.category.into(), (i64::from(limit) + 1).into(),
+                input.category.into(), input.source.into(), (i64::from(limit) + 1).into(),
             ],
         )).await.map_err(backend)?;
         tx.commit().await.map_err(backend)?;

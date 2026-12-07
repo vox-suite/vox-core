@@ -21,45 +21,135 @@ pub struct Rule {
 pub struct TopologyEdge {
     id: String,
     from: String,
-    to: &'static str,
+    to: String,
     kind: &'static str,
     operations: Vec<Operation>,
     purpose: &'static str,
     resource: Option<String>,
     instance_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_capability: Option<&'static str>,
 }
 
 impl TopologyEdge {
+    pub fn allowed_by_contract(
+        &self,
+        contracts: &std::collections::HashMap<String, crate::connections::ConnectorContract>,
+    ) -> bool {
+        if self.from == "orchestrator"
+            && self.kind == "invocation"
+            && let Some(provider) = crate::connections::Provider::for_module(&self.to)
+        {
+            return !contracts
+                .get(&self.to)
+                .cloned()
+                .unwrap_or_else(|| crate::connections::ConnectorContract::defaults(provider))
+                .orchestrator
+                .is_empty();
+        }
+        true
+    }
+
+    pub fn sync_contract_edge(
+        &self,
+        contracts: &std::collections::HashMap<String, crate::connections::ConnectorContract>,
+    ) -> Option<Self> {
+        use crate::connections::{ConnectorContract, FunctionOperation, Provider};
+        if self.kind != "storage" || !self.operations.contains(&Operation::Write) {
+            return None;
+        }
+        let provider = Provider::for_module(&self.from)?;
+        let contract = contracts
+            .get(&self.from)
+            .cloned()
+            .unwrap_or_else(|| ConnectorContract::defaults(provider));
+        if !contract.sync_to_database {
+            return None;
+        }
+        let function = provider.functions().into_iter().find(|function| {
+            function.operation == FunctionOperation::Sync
+                && function.resource == self.resource.as_deref()
+        })?;
+        Some(Self {
+            id: format!("{}:sync", self.id),
+            from: self.from.clone(),
+            to: self.to.clone(),
+            kind: "sync_storage",
+            operations: vec![Operation::Write],
+            purpose: "Write synchronized records to owned storage",
+            resource: self.resource.clone(),
+            instance_id: self.instance_id,
+            source_capability: Some(function.id),
+        })
+    }
+
+    pub(crate) fn module_functions(target: &'static str) -> Self {
+        Self {
+            id: format!("orchestrator-functions-{target}"),
+            from: "orchestrator".into(),
+            to: target.into(),
+            kind: "invocation",
+            operations: vec![Operation::Invoke],
+            purpose: "Route registered module functions",
+            resource: None,
+            instance_id: None,
+            source_capability: None,
+        }
+    }
+
     pub(crate) fn service(from: &str, target: &'static str, rule: Rule) -> Self {
         Self {
             id: format!("{from}-{target}"),
             from: from.into(),
-            to: target,
+            to: target.into(),
             kind: "invocation",
             operations: rule.operations(),
             purpose: rule.purpose,
             resource: None,
             instance_id: None,
+            source_capability: None,
         }
     }
 
-    pub(crate) fn projection(
+    pub(crate) fn source_read(
         id: Uuid,
-        from: String,
-        to: &'static str,
+        source: String,
+        reader: &'static str,
         instance: Uuid,
         export: &Export,
         input: &Input,
     ) -> Self {
         Self {
             id: id.to_string(),
-            from,
-            to,
-            kind: "projection",
-            operations: vec![Operation::Publish],
+            from: reader.into(),
+            to: source,
+            kind: "source_read",
+            operations: vec![Operation::Read],
             purpose: input.purpose,
             resource: Some(export.resource.clone()),
             instance_id: Some(instance),
+            source_capability: None,
+        }
+    }
+
+    pub(crate) fn event_delivery(
+        id: Uuid,
+        listener: &'static str,
+        instance: Uuid,
+        module: &'static str,
+        capability: &'static str,
+        resource: &str,
+    ) -> Self {
+        Self {
+            id: format!("{id}:event"),
+            from: module.into(),
+            to: listener.into(),
+            kind: "event_delivery",
+            operations: vec![Operation::Publish],
+            purpose: "Deliver committed record changes",
+            resource: Some(resource.into()),
+            instance_id: Some(instance),
+            source_capability: Some(capability),
         }
     }
 
@@ -72,12 +162,13 @@ impl TopologyEdge {
         Some(Self {
             id: storage_edge_id(instance, &grant.resource),
             from: module.into(),
-            to: "database",
+            to: "database".into(),
             kind: "storage",
             operations,
             purpose: rule.purpose,
             resource: Some(grant.resource),
             instance_id: Some(instance),
+            source_capability: None,
         })
     }
 }

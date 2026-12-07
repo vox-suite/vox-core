@@ -30,6 +30,70 @@ struct Stored {
 }
 
 impl ScopedStorage {
+    pub(crate) async fn list_by_instant(
+        &self,
+        resource: &str,
+        field: &str,
+        range: std::ops::Range<DateTime<Utc>>,
+        cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<Page> {
+        let invalid = || StorageError::Invalid("invalid record range or cursor".into());
+        if range.start >= range.end || !(1..=100).contains(&limit) {
+            return Err(invalid());
+        }
+        let store = self.resource(resource, Operation::Read).await?;
+        if store
+            .resource
+            .resource
+            .fields
+            .get(field)
+            .map(|field| field.kind)
+            != Some(FieldType::Instant)
+        {
+            return Err(invalid());
+        }
+        let column = Alias::new(format!("f_{field}"));
+        let id = Alias::new("id");
+        let mut query = store.select();
+        query
+            .and_where(Expr::col(Alias::new("deleted_at")).is_null())
+            .and_where(Expr::col(column.clone()).gte(range.start))
+            .and_where(Expr::col(column.clone()).lt(range.end))
+            .order_by(column.clone(), Order::Desc)
+            .order_by(id.clone(), Order::Desc)
+            .limit(u64::from(limit) + 1);
+        if let Some(cursor) = cursor {
+            let (instant, record) = cursor.split_once('/').ok_or_else(invalid)?;
+            let instant: DateTime<Utc> = instant.parse().map_err(|_| invalid())?;
+            let record = Uuid::parse_str(record).map_err(|_| invalid())?;
+            if !range.contains(&instant) {
+                return Err(invalid());
+            }
+            query.and_where(
+                Expr::col(column.clone())
+                    .lt(instant)
+                    .or(Expr::col(column).eq(instant).and(Expr::col(id).lt(record))),
+            );
+        }
+        let (records, has_next) = store.page(query, limit).await?;
+        let next_cursor = if has_next {
+            records.last().and_then(|record| {
+                record
+                    .data
+                    .get(field)?
+                    .as_str()
+                    .map(|instant| format!("{instant}/{}", record.receipt.source.record_id))
+            })
+        } else {
+            None
+        };
+        Ok(Page {
+            records,
+            next_cursor,
+        })
+    }
+
     pub(crate) async fn read_bound(
         &self,
         resource: &str,
@@ -61,6 +125,21 @@ impl ScopedStorage {
 }
 
 impl ResourceTransaction<'_> {
+    async fn page(self, query: SelectStatement, limit: u32) -> Result<(Vec<Record>, bool)> {
+        let mut rows = self
+            .tx
+            .query_all(DbBackend::Postgres.build(&query))
+            .await
+            .map_err(backend)?;
+        let has_next = rows.len() > limit as usize;
+        rows.truncate(limit as usize);
+        let records = rows
+            .into_iter()
+            .map(|row| self.decode(row).map(|stored| stored.record))
+            .collect::<Result<Vec<_>>>()?;
+        self.tx.commit().await.map_err(backend)?;
+        Ok((records, has_next))
+    }
     fn table(&self) -> (Alias, Alias) {
         (Alias::new("vox_storage"), Alias::new(self.resource.table()))
     }
@@ -361,6 +440,22 @@ impl ResourceTransaction<'_> {
                     count: 1,
                 },
             );
+            if self.operation == Operation::Write
+                && let Some((module, capability)) = crate::connections::connector_event(
+                    &self.scope.module,
+                    &self.resource.resource.name,
+                    None,
+                )
+            {
+                self.scope.activity.publish(
+                    self.scope.tenant,
+                    Activity::ConnectorEvent {
+                        module,
+                        capability,
+                        listener: None,
+                    },
+                );
+            }
         }
         Ok(())
     }
@@ -459,18 +554,7 @@ impl Storage for ScopedStorage {
                 .map_err(|_| StorageError::Invalid("invalid cursor".into()))?;
             query.and_where(Expr::col(Alias::new("id")).gt(id));
         }
-        let mut rows = store
-            .tx
-            .query_all(DbBackend::Postgres.build(&query))
-            .await
-            .map_err(backend)?;
-        let has_next = rows.len() > limit as usize;
-        rows.truncate(limit as usize);
-        let records = rows
-            .into_iter()
-            .map(|row| store.decode(row).map(|stored| stored.record))
-            .collect::<Result<Vec<_>>>()?;
-        store.tx.commit().await.map_err(backend)?;
+        let (records, has_next) = store.page(query, limit).await?;
         let next_cursor = if has_next {
             records
                 .last()

@@ -68,6 +68,7 @@ async fn stream(
     let lifetime = sleep(max_lifetime);
     tokio::pin!(lifetime);
     let mut pending = HashMap::new();
+    let mut pending_events = Vec::new();
     let mut status_changed = false;
 
     loop {
@@ -92,10 +93,23 @@ async fn stream(
                         }).or_insert(event.activity);
                     }
                     Activity::ConnectorStatus => status_changed = true,
+                    Activity::ConnectorEvent { module, capability, listener } => {
+                        let key = (*module, *capability, *listener);
+                        if !pending_events.contains(&key) {
+                            pending_events.push(key);
+                        }
+                    }
+                    Activity::AgentTrace { .. } => {
+                        let Ok(json) = serde_json::to_string(&event.activity) else { return; };
+                        if !send(&mut socket, Message::Text(json.into())).await { return; }
+                    }
                 }
             }
-            _ = batch.tick(), if status_changed || !pending.is_empty() => {
+            _ = batch.tick(), if status_changed || !pending.is_empty() || !pending_events.is_empty() => {
                 for activity in pending.drain().map(|(_, activity)| activity)
+                    .chain(pending_events.drain(..).map(|(module, capability, listener)| {
+                        Activity::ConnectorEvent { module, capability, listener }
+                    }))
                     .chain(status_changed.then_some(Activity::ConnectorStatus)) {
                     let Ok(json) = serde_json::to_string(&activity) else { return; };
                     if !send(&mut socket, Message::Text(json.into())).await { return; }
@@ -103,5 +117,79 @@ async fn stream(
                 status_changed = false;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Router, extract::Path, routing::get};
+    use futures_util::StreamExt;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::connect_async;
+    use vox_core::activity::AgentTrace;
+
+    #[tokio::test]
+    async fn streams_trace_phases_in_order_only_to_the_owning_tenant() {
+        let (events, _) = broadcast::channel(8);
+        let send_events = events.clone();
+        let routes = Router::new().route(
+            "/{tenant}",
+            get(move |Path(tenant), upgrade: WebSocketUpgrade| {
+                let receiver = events.subscribe();
+                async move {
+                    upgrade.on_upgrade(move |socket| {
+                        stream(socket, tenant, receiver, Duration::from_secs(5))
+                    })
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+
+        let tenant = Uuid::new_v4();
+        let (mut owner, _) = connect_async(format!("ws://{address}/{tenant}"))
+            .await
+            .unwrap();
+        let (mut other, _) = connect_async(format!("ws://{address}/{}", Uuid::new_v4()))
+            .await
+            .unwrap();
+
+        for (step, expected) in [
+            (
+                AgentTrace::Discover,
+                serde_json::json!({"type":"agent_trace", "phase":"discover"}),
+            ),
+            (
+                AgentTrace::Invoke {
+                    module: "orchestrator",
+                    capability: "get_utc_time",
+                    from_agent: true,
+                },
+                serde_json::json!({
+                    "type":"agent_trace", "phase":"invoke", "module":"orchestrator", "capability":"get_utc_time", "from_agent":true
+                }),
+            ),
+        ] {
+            send_events
+                .send(TenantActivity {
+                    tenant,
+                    activity: Activity::AgentTrace { step },
+                })
+                .unwrap();
+            let frame = timeout(Duration::from_secs(1), owner.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let actual: serde_json::Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            assert_eq!(actual, expected);
+        }
+        assert!(
+            timeout(Duration::from_millis(50), other.next())
+                .await
+                .is_err()
+        );
     }
 }
