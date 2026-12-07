@@ -12,6 +12,8 @@ use crate::{
     policy::{Operation, Rule},
 };
 
+const GEMINI_CHAT_URL: &str =
+    "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
 const OPENAI_CHAT_URL: &str = "https://api.openai.com/v1/chat/completions";
 const TIME_TOOL: &str = "get_utc_time";
 
@@ -136,11 +138,16 @@ impl Agent {
             Ok(_) | Err(env::VarError::NotPresent) => return Ok(None),
             Err(err) => return Err(err.into()),
         };
-        let api_key = env::var("OPENAI_API_KEY")
+        let (credential, url) = if model.starts_with("gemini-") {
+            ("GEMINI_API_KEY", GEMINI_CHAT_URL)
+        } else {
+            ("OPENAI_API_KEY", OPENAI_CHAT_URL)
+        };
+        let api_key = env::var(credential)
             .ok()
             .filter(|key| !key.trim().is_empty())
-            .ok_or("OPENAI_API_KEY is required when VOX_AGENT_MODEL is set")?;
-        Ok(Some(Self::new(model, api_key, OPENAI_CHAT_URL.into())?))
+            .ok_or_else(|| format!("{credential} is required when VOX_AGENT_MODEL is set"))?;
+        Ok(Some(Self::new(model, api_key, url.into())?))
     }
 
     fn new(model: String, api_key: String, url: String) -> Result<Self, reqwest::Error> {
@@ -246,18 +253,28 @@ impl Agent {
     ) -> Result<Completion, AgentError> {
         let model_rule = Rule::service("orchestrator", "model").ok_or(AgentError::Denied)?;
         authorize_dispatch(&model_rule)?;
+        let mut request = json!({
+            "model": self.model,
+            "messages": messages,
+            "max_completion_tokens": 1024,
+            "tools": tools,
+        });
+        if self.model.starts_with("gemini-") {
+            request["reasoning_effort"] = "minimal".into();
+            for tool in request["tools"].as_array_mut().into_iter().flatten() {
+                if let Some(function) = tool["function"].as_object_mut() {
+                    function.remove("strict");
+                }
+            }
+        } else {
+            request["store"] = false.into();
+            request["parallel_tool_calls"] = false.into();
+        }
         let mut response = self
             .client
             .post(&self.url)
             .bearer_auth(&self.api_key)
-            .json(&json!({
-                "model": self.model,
-                "messages": messages,
-                "store": false,
-                "max_completion_tokens": 1024,
-                "parallel_tool_calls": false,
-                "tools": tools,
-            }))
+            .json(&request)
             .send()
             .await
             .and_then(reqwest::Response::error_for_status)
@@ -448,6 +465,9 @@ struct ToolCall {
     #[serde(rename = "type")]
     kind: String,
     function: Function,
+    // Gemini uses this metadata to continue a tool turn.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    extra_content: Option<Value>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -547,6 +567,39 @@ mod tests {
         let result: Value =
             serde_json::from_str(tool_message["content"].as_str().unwrap()).unwrap();
         assert!(chrono::DateTime::parse_from_rfc3339(result["utc"].as_str().unwrap()).is_ok());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn gemini_tool_followup_keeps_the_signature() {
+        let mut reply = tool_request(TIME_TOOL, "{}");
+        let signature = json!({"google": {"thought_signature": "test-signature"}});
+        reply["choices"][0]["message"]["tool_calls"][0]["extra_content"] = signature.clone();
+        let (mut agent, model, server) = mock_model([
+            reply,
+            json!({"choices": [{"finish_reason": "stop", "message": {"content": "Time checked."}}]}),
+        ]).await;
+        agent.model = "gemini-3.1-flash-lite".into();
+
+        assert_eq!(
+            agent
+                .chat("What time is it?", &Rule::agent_dispatch(), None, |_| {})
+                .await
+                .unwrap(),
+            "Time checked."
+        );
+        let model = model.lock().unwrap();
+        let initial = &model.requests[0];
+        assert!(initial.get("store").is_none());
+        assert!(initial.get("parallel_tool_calls").is_none());
+        assert!(initial["tools"][0]["function"].get("strict").is_none());
+        assert!(
+            model.requests[1]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| { message["tool_calls"][0]["extra_content"] == signature })
+        );
         server.abort();
     }
 

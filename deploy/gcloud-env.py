@@ -56,7 +56,9 @@ def main(destination):
 
     provider = {}
     if model := os.environ.get("VOX_AGENT_MODEL"):
-        provider.update(VOX_AGENT_MODEL=model, OPENAI_API_KEY=secret("OPENAI_API_KEY"))
+        credential = "GEMINI_API_KEY" if model.startswith("gemini-") else "OPENAI_API_KEY"
+        provider.update(VOX_AGENT_MODEL=model)
+        provider[credential] = secret(credential)
     if redirect := os.environ.get("SPOTIFY_REDIRECT_URI"):
         provider.update(SPOTIFY_CLIENT_ID=secret("SPOTIFY_CLIENT_ID"), SPOTIFY_REDIRECT_URI=redirect)
     if redirect := os.environ.get("PSN_REDIRECT_URI"):

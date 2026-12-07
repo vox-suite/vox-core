@@ -100,7 +100,7 @@ jobs:
           GOOGLE_CONNECTOR_REDIRECT_URI: ${{ vars.GOOGLE_CONNECTOR_REDIRECT_URI }}
           VOX_GMAIL_ENABLED: ${{ vars.VOX_GMAIL_ENABLED }}
           VOX_DEVREV_ENABLED: ${{ vars.VOX_DEVREV_ENABLED }}
-          VOX_AGENT_MODEL: ${{ vars.VOX_AGENT_MODEL }}
+          VOX_AGENT_MODEL: ${{ vars.VOX_AGENT_MODEL || 'gemini-3.1-flash-lite' }}
         run: python3 release/gcloud-env.py release
       - name: Install the verified release over SSH
         env:

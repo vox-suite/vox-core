@@ -106,6 +106,9 @@ workflow. Grant that identity access to the named Secret Manager entries
 used by [the deployment script](deploy/gcloud-env.py).
 
 The workflow reads secrets from `vox-agent-507800` after the verification job.
+The Oracle Agent uses Gemini 3.1 Flash-Lite by default. The workflow loads
+`GEMINI_API_KEY` into Core’s private environment. Set `VOX_AGENT_MODEL` to
+override the model.
 It sends the verified bundle and separate private environment files over SSH.
 The deployment serializes releases, applies versioned migrations, and checks
 both services before switching the current bundle. Keep database backups and
