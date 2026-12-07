@@ -48,6 +48,10 @@ impl ConnectionService {
         self.storage.activity.subscribe()
     }
 
+    pub async fn storage_edges(&self, tenant: Uuid) -> Result<Vec<crate::policy::TopologyEdge>> {
+        Ok(self.storage.storage_edges(tenant).await?)
+    }
+
     pub fn provider_availability(&self) -> serde_json::Value {
         serde_json::json!({
             "spotify": self.spotify.is_some(),

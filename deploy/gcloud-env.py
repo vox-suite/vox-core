@@ -55,6 +55,8 @@ def main(destination):
         return urlunsplit(admin._replace(netloc=netloc, query=urlencode(query)))
 
     provider = {}
+    if model := os.environ.get("VOX_AGENT_MODEL"):
+        provider.update(VOX_AGENT_MODEL=model, OPENAI_API_KEY=secret("OPENAI_API_KEY"))
     if redirect := os.environ.get("SPOTIFY_REDIRECT_URI"):
         provider.update(SPOTIFY_CLIENT_ID=secret("SPOTIFY_CLIENT_ID"), SPOTIFY_REDIRECT_URI=redirect)
     if redirect := os.environ.get("PSN_REDIRECT_URI"):

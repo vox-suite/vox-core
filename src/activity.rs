@@ -7,6 +7,8 @@ use uuid::Uuid;
 pub enum Activity {
     CanvasActivity {
         id: Uuid,
+        edge_id: String,
+        instance_id: Uuid,
         from: String,
         to: &'static str,
         operation: &'static str,

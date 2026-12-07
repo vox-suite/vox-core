@@ -70,7 +70,9 @@ impl ScopedStorage {
 
     /// Inspect up to 100 retained changes for this resource. A worker will own delivery.
     pub async fn changes(&self, resource: &str) -> StorageResult<Vec<Change>> {
-        let (tx, _) = self.transaction(Some(resource), false).await?;
+        let (tx, _) = self
+            .transaction(Some(resource), crate::policy::Operation::Read)
+            .await?;
         resource_lock(&tx, &self.module, resource, true).await?;
         let definition = registered(&tx, &self.module, resource)
             .await?

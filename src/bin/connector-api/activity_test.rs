@@ -63,6 +63,7 @@ async fn activity_socket_routes_committed_writes_only_to_the_owning_tenant() {
     }
     let state = AppState {
         service: Arc::new(ConnectionService::new(storage, &[0; 32], None, None).unwrap()),
+        agent: None,
         auth_user_url: auth_url.parse().unwrap(),
         auth_key: "fixture".into(),
         auth_client: reqwest::Client::new(),
@@ -71,6 +72,36 @@ async fn activity_socket_routes_committed_writes_only_to_the_owning_tenant() {
     let bind = server.local_addr().unwrap();
     let address = format!("ws://{bind}/v1/canvas/activity");
     tokio::spawn(async { axum::serve(server, app(state)).await.unwrap() });
+
+    let client = reqwest::Client::new();
+    let topology_route = format!("http://{bind}/v1/connector-accounts/topology");
+    let topology = |token| client.get(&topology_route).bearer_auth(token).send();
+    assert_eq!(
+        topology("unsigned").await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let observer_topology: serde_json::Value =
+        topology("observer").await.unwrap().json().await.unwrap();
+    assert_eq!(observer_topology["edges"], json!([]));
+    let owner_topology: serde_json::Value = topology("writer").await.unwrap().json().await.unwrap();
+    assert_eq!(owner_topology["coverage"], "partial");
+    let edges = owner_topology["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), connectors.len());
+    let spotify_edge = edges.iter().find(|edge| edge["from"] == "spotify").unwrap();
+    assert_eq!(spotify_edge["operations"], json!(["read", "write"]));
+    assert_eq!(spotify_edge["resource"], "playback");
+    let chat_route = format!("http://{bind}/v1/connector-accounts/agent/chat");
+    assert_eq!(
+        client
+            .post(chat_route)
+            .bearer_auth("writer")
+            .json(&json!({"message":"Time?"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+    );
 
     let Err(tokio_tungstenite::tungstenite::Error::Http(response)) =
         connect_async(address.as_str()).await
@@ -111,10 +142,11 @@ async fn activity_socket_routes_committed_writes_only_to_the_owning_tenant() {
         assert_eq!(message["from"], module);
         assert_eq!(message["to"], "database");
         assert_eq!(message["operation"], "storage.write");
+        assert_eq!(message["instance_id"], scope.instance_id().to_string());
+        assert!(edges.iter().any(|edge| edge["id"] == message["edge_id"]));
         assert_eq!(message["count"], 1);
         assert!(message.get("tenant").is_none());
     }
-    let client = reqwest::Client::new();
     let takeout = json!([{
         "products": ["YouTube"],
         "title": "Watched Connector Test",

@@ -10,6 +10,7 @@ use vox_connections::{
     Storage, StorageError, Update, Upsert, Upserted,
 };
 
+use crate::policy::Operation;
 use crate::provisioning::{Registered, registered, resource_lock};
 use crate::{ChangeKind, ScopedStorage, activity::Activity, backend, column, stmt};
 
@@ -19,6 +20,7 @@ struct ResourceTransaction<'a> {
     resource: Registered,
     fence: i64,
     changed: bool,
+    operation: Operation,
 }
 
 struct Stored {
@@ -28,8 +30,8 @@ struct Stored {
 }
 
 impl ScopedStorage {
-    async fn resource(&self, name: &str, write: bool) -> Result<ResourceTransaction<'_>> {
-        let (tx, fence) = self.transaction(Some(name), write).await?;
+    async fn resource(&self, name: &str, operation: Operation) -> Result<ResourceTransaction<'_>> {
+        let (tx, fence) = self.transaction(Some(name), operation).await?;
         resource_lock(&tx, &self.module, name, true).await?;
         let resource = registered(&tx, &self.module, name)
             .await?
@@ -40,6 +42,7 @@ impl ScopedStorage {
             resource,
             fence,
             changed: false,
+            operation,
         })
     }
 }
@@ -331,9 +334,17 @@ impl ResourceTransaction<'_> {
                 self.scope.tenant,
                 Activity::CanvasActivity {
                     id: Uuid::new_v4(),
+                    edge_id: crate::policy::storage_edge_id(
+                        self.scope.instance,
+                        &self.resource.resource.name,
+                    ),
+                    instance_id: self.scope.instance,
                     from: self.scope.module.clone(),
                     to: "database",
-                    operation: "storage.write",
+                    operation: match self.operation {
+                        Operation::Delete => "storage.delete",
+                        _ => "storage.write",
+                    },
                     count: 1,
                 },
             );
@@ -402,7 +413,7 @@ fn fingerprint(action: &str, id: Option<Uuid>, input: &impl Serialize) -> Result
 #[async_trait::async_trait]
 impl Storage for ScopedStorage {
     async fn create(&self, resource: &str, input: Create) -> Result<Receipt> {
-        let mut store = self.resource(resource, true).await?;
+        let mut store = self.resource(resource, Operation::Write).await?;
         let fingerprint = fingerprint("create", None, &input)?;
         if let Some(receipt) = store.previous(input.operation_id, &fingerprint).await? {
             return Ok(receipt);
@@ -413,7 +424,7 @@ impl Storage for ScopedStorage {
     }
 
     async fn get(&self, resource: &str, id: Uuid) -> Result<Option<Record>> {
-        let store = self.resource(resource, false).await?;
+        let store = self.resource(resource, Operation::Read).await?;
         let stored = store.find(Expr::col(Alias::new("id")).eq(id)).await?;
         store.tx.commit().await.map_err(backend)?;
         Ok(stored
@@ -427,7 +438,7 @@ impl Storage for ScopedStorage {
                 "page size must be between 1 and 100".into(),
             ));
         }
-        let store = self.resource(resource, false).await?;
+        let store = self.resource(resource, Operation::Read).await?;
         let mut query = store.select();
         query
             .and_where(Expr::col(Alias::new("deleted_at")).is_null())
@@ -464,7 +475,7 @@ impl Storage for ScopedStorage {
     }
 
     async fn update(&self, resource: &str, id: Uuid, input: Update) -> Result<Receipt> {
-        let mut store = self.resource(resource, true).await?;
+        let mut store = self.resource(resource, Operation::Write).await?;
         let fingerprint = fingerprint("update", Some(id), &input)?;
         if let Some(receipt) = store.previous(input.operation_id, &fingerprint).await? {
             return Ok(receipt);
@@ -478,7 +489,7 @@ impl Storage for ScopedStorage {
     }
 
     async fn delete(&self, resource: &str, id: Uuid, input: Delete) -> Result<Receipt> {
-        let mut store = self.resource(resource, true).await?;
+        let mut store = self.resource(resource, Operation::Delete).await?;
         let fingerprint = fingerprint("delete", Some(id), &input)?;
         if let Some(receipt) = store.previous(input.operation_id, &fingerprint).await? {
             return Ok(receipt);
@@ -491,7 +502,7 @@ impl Storage for ScopedStorage {
     }
 
     async fn begin_sync(&self) -> Result<i64> {
-        let (tx, _) = self.transaction(None, true).await?;
+        let (tx, _) = self.transaction(None, Operation::Write).await?;
         let row = tx
             .query_one(stmt(
                 "UPDATE vox_storage.bindings SET sync_fence = sync_fence + 1
@@ -507,7 +518,7 @@ impl Storage for ScopedStorage {
     }
 
     async fn upsert(&self, resource: &str, input: Upsert) -> Result<Upserted> {
-        let mut store = self.resource(resource, true).await?;
+        let mut store = self.resource(resource, Operation::Write).await?;
         if !store.resource.resource.provider_keys
             || input.provider_key.trim().is_empty()
             || input.provider_key.len() > 512

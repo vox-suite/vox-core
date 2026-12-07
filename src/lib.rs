@@ -1,6 +1,8 @@
 pub mod activity;
+pub mod agent;
 mod changes;
 pub mod connections;
+pub mod policy;
 mod provisioning;
 mod records;
 
@@ -8,11 +10,12 @@ use sea_orm::{
     ConnectionTrait, Database, DatabaseConnection, DatabaseTransaction, DbBackend, DbErr,
     QueryResult, Statement, TransactionTrait, Value,
 };
-use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use vox_connections::{Manifest, Result, StorageError};
 
 pub use changes::{Change, ChangeKind};
+pub use policy::Grant;
+use policy::{Operation, TopologyEdge};
 
 pub struct StorageHost {
     pub(crate) admin: DatabaseConnection,
@@ -28,23 +31,6 @@ pub struct ScopedStorage {
     module: String,
     generation: i64,
     activity: activity::ActivityBus,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Grant {
-    pub resource: String,
-    pub read: bool,
-    pub write: bool,
-}
-
-impl Grant {
-    pub fn read_write(resource: &str) -> Self {
-        Self {
-            resource: resource.to_owned(),
-            read: true,
-            write: true,
-        }
-    }
 }
 
 pub(crate) fn stmt(sql: impl Into<String>, values: impl IntoIterator<Item = Value>) -> Statement {
@@ -115,7 +101,11 @@ impl StorageHost {
         .validate()?;
         let mut resources = std::collections::BTreeSet::new();
         for grant in grants {
-            if (!grant.read && !grant.write) || !resources.insert(&grant.resource) {
+            let rule = grant.storage_rule(module);
+            if rule.operations().is_empty()
+                || (grant.delete && !rule.allows(Operation::Delete))
+                || !resources.insert(&grant.resource)
+            {
                 return Err(StorageError::Invalid("invalid resource grants".into()));
             }
             if provisioning::registered(tx, module, &grant.resource)
@@ -170,7 +160,8 @@ impl StorageHost {
 
     /// Revocation serializes with the binding lock held by in-flight operations.
     pub async fn revoke(&self, tenant: Uuid, instance: Uuid) -> Result<()> {
-        self.admin
+        let result = self
+            .admin
             .execute(stmt(
                 "UPDATE vox_storage.bindings SET active = false, generation = generation + 1
              WHERE tenant_id = $1 AND instance_id = $2 AND active",
@@ -178,7 +169,36 @@ impl StorageHost {
             ))
             .await
             .map_err(backend)?;
+        if result.rows_affected() > 0 {
+            self.activity
+                .publish(tenant, activity::Activity::ConnectorStatus);
+        }
         Ok(())
+    }
+
+    async fn storage_edges(&self, tenant: Uuid) -> Result<Vec<TopologyEdge>> {
+        let bindings = self
+            .admin
+            .query_all(stmt(
+                "SELECT module, instance_id, grants FROM vox_storage.bindings
+             WHERE tenant_id = $1 AND active ORDER BY module, instance_id",
+                [tenant.into()],
+            ))
+            .await
+            .map_err(backend)?;
+        let mut edges = Vec::new();
+        for binding in bindings {
+            let module: String = column(&binding, "module")?;
+            let instance = column(&binding, "instance_id")?;
+            let grants: Vec<Grant> = serde_json::from_value(column(&binding, "grants")?)
+                .map_err(|_| StorageError::Backend)?;
+            edges.extend(
+                grants
+                    .into_iter()
+                    .filter_map(|grant| TopologyEdge::storage(&module, instance, grant)),
+            );
+        }
+        Ok(edges)
     }
 }
 
@@ -190,7 +210,7 @@ impl ScopedStorage {
     pub(crate) async fn transaction(
         &self,
         resource: Option<&str>,
-        write: bool,
+        operation: Operation,
     ) -> Result<(DatabaseTransaction, i64)> {
         let tx = self.db.begin().await.map_err(backend)?;
         tx.query_one(stmt(
@@ -202,7 +222,11 @@ impl ScopedStorage {
         ))
         .await
         .map_err(backend)?;
-        let lock = if write { "FOR UPDATE" } else { "FOR SHARE" };
+        let lock = if operation == Operation::Read {
+            "FOR SHARE"
+        } else {
+            "FOR UPDATE"
+        };
         let binding = tx.query_one(stmt(
             format!("SELECT grants, sync_fence FROM vox_storage.bindings
                      WHERE tenant_id = $1 AND instance_id = $2 AND module = $3 AND active AND generation = $4 {lock}"),
@@ -212,9 +236,17 @@ impl ScopedStorage {
             .map_err(|_| StorageError::Backend)?;
         if !grants.iter().any(|grant| {
             resource.is_none_or(|name| name == grant.resource)
-                && if write { grant.write } else { grant.read }
+                && grant.storage_rule(&self.module).allows(operation)
         }) {
             return Err(StorageError::Denied);
+        }
+        if operation == Operation::Delete {
+            tx.query_one(stmt(
+                "SELECT set_config('vox.storage_operation', 'delete', true)",
+                [],
+            ))
+            .await
+            .map_err(backend)?;
         }
         Ok((tx, column(&binding, "sync_fence")?))
     }

@@ -83,8 +83,8 @@ async fn stream(
                 let Ok(event) = event else { return; };
                 if event.tenant != tenant { continue; }
                 match &event.activity {
-                    Activity::CanvasActivity { from, to, operation, count, .. } => {
-                        let key = (from.clone(), *to, *operation);
+                    Activity::CanvasActivity { edge_id, operation, count, .. } => {
+                        let key = (edge_id.clone(), *operation);
                         pending.entry(key).and_modify(|entry| {
                             if let Activity::CanvasActivity { count: total, .. } = entry {
                                 *total = total.saturating_add(*count);

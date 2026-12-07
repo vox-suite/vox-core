@@ -23,6 +23,12 @@ Set Desktop's `VOX_CONNECTOR_API_URL` to this server, or route `/v1/connector-ac
 
 The credential and pending setup tables remain private to Core. GitHub schedules its own syncs. Disconnect with data removal is tracked separately. Spotify requires deletion of a user's personal data on disconnect before rollout. [Spotify Developer Policy](https://developer.spotify.com/policy)
 
+## Connections permissions and Vox Agent
+
+Desktop reads the authenticated `GET /v1/connector-accounts/topology` endpoint for effective permission edges. The response labels this slice as partial while other Vox runtimes move onto the shared policy. Spotify's playback handle has read and write permissions. Deleting a record requires a separate grant.
+
+Set `VOX_AGENT_MODEL` and the server-side `OPENAI_API_KEY` to enable the Vox Agent text entry point and its Orchestrator edge. The first tool reads the server clock. Agent dispatch receives no connector data.
+
 ## Calendar, Gmail, and DevRev accounts
 
 Google Calendar uses read-only event access and the primary calendar. Gmail

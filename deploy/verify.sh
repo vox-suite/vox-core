@@ -82,4 +82,4 @@ compose run --rm migrate
 db=$(compose port db 5432)
 VOX_TEST_ADMIN_URL="postgres://postgres:local-admin@$db/postgres" \
 VOX_TEST_RUNTIME_URL="postgres://vox_runtime:local-runtime@$db/postgres" \
-cargo test --locked --manifest-path "$(dirname "$0")/../Cargo.toml" --bin connector-api --test storage_e2e -- --ignored
+cargo test --locked --manifest-path "$(dirname "$0")/../Cargo.toml" --lib --bin connector-api --test storage_e2e -- --include-ignored

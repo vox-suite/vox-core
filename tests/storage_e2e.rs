@@ -2,7 +2,7 @@ use sea_orm::{ConnectionTrait, Database, DatabaseConnection, DbBackend, Statemen
 use serde_json::json;
 use uuid::Uuid;
 use vox_connections::{
-    Create, Data, Delete, Manifest, Storage, Update,
+    Create, Data, Delete, Manifest, Storage, StorageError, Update,
     providers::{playstation, spotify},
 };
 use vox_core::{Grant, StorageHost, connections::ConnectionService};
@@ -21,7 +21,7 @@ async fn a_connector_can_round_trip_records_without_crossing_tenants() {
         None,
     )
     .unwrap();
-    let track = serde_json::from_value(json!({
+    let track: Data = serde_json::from_value(json!({
         "track_id": "track-1",
         "title": "One track",
         "played_at": "2026-12-06T12:00:00Z",
@@ -43,8 +43,47 @@ async fn a_connector_can_round_trip_records_without_crossing_tenants() {
         "play_count": "1"
     }))
     .unwrap();
-    round_trip(&host, &db, &service, spotify::manifest(), track).await;
+    round_trip(&host, &db, &service, spotify::manifest(), track.clone()).await;
     round_trip(&host, &db, &service, playstation::manifest(), game).await;
+    let mut manifest = spotify::manifest();
+    manifest.module = "timeline_fixture".into();
+    let resource = &manifest.resources[0].name;
+    host.provision(&manifest).await.unwrap();
+    let mut grant = Grant::read_write(resource);
+    grant.delete = true;
+    let timeline = host
+        .grant(Uuid::new_v4(), &manifest.module, &[grant])
+        .await
+        .unwrap();
+    let receipt = timeline
+        .create(
+            resource,
+            Create {
+                operation_id: Uuid::new_v4(),
+                schema_version: 1,
+                data: track,
+            },
+        )
+        .await
+        .unwrap();
+    timeline
+        .delete(
+            resource,
+            receipt.source.record_id,
+            Delete {
+                operation_id: Uuid::new_v4(),
+                expected_revision: receipt.revision,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        timeline
+            .get(resource, receipt.source.record_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 async fn round_trip(
@@ -144,7 +183,7 @@ async fn round_trip(
         reopened.get(resource, id).await.unwrap().unwrap().data,
         data
     );
-    reopened
+    let deletion = reopened
         .delete(
             resource,
             id,
@@ -153,7 +192,17 @@ async fn round_trip(
                 expected_revision: updated.revision,
             },
         )
-        .await
-        .unwrap();
-    assert!(reopened.get(resource, id).await.unwrap().is_none());
+        .await;
+    assert!(matches!(deletion, Err(StorageError::Denied)));
+    assert_eq!(
+        reopened.get(resource, id).await.unwrap().unwrap().data,
+        data
+    );
+    assert_eq!(service.storage_edges(tenant).await.unwrap().len(), 1);
+    host.revoke(tenant, reopened.instance_id()).await.unwrap();
+    assert!(matches!(
+        reopened.get(resource, id).await,
+        Err(StorageError::Denied)
+    ));
+    assert!(service.storage_edges(tenant).await.unwrap().is_empty());
 }

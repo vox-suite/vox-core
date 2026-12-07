@@ -17,7 +17,7 @@ use vox_connections::{
     },
 };
 
-use crate::{Grant, StorageHost, backend, column, stmt};
+use crate::{Grant, StorageHost, backend, column, policy::Rule, stmt};
 use credentials::Cipher;
 
 #[derive(Debug, thiserror::Error)]
@@ -85,6 +85,10 @@ impl Provider {
         }
     }
 
+    pub(crate) fn storage_policy(self) -> (&'static str, Rule) {
+        (self.resource(), Rule::connector_sync())
+    }
+
     fn google_kind(self) -> Result<google::Kind> {
         match self {
             Self::GoogleCalendar => Ok(google::Kind::Calendar),
@@ -94,18 +98,23 @@ impl Provider {
     }
 
     fn from_row(row: &QueryResult) -> Result<Self> {
-        match column::<String>(row, "provider")?.as_str() {
-            spotify::MODULE => Ok(Self::Spotify),
-            playstation::MODULE => Ok(Self::PlayStation),
-            "google_calendar" => Ok(Self::GoogleCalendar),
-            "gmail" => Ok(Self::Gmail),
-            devrev::MODULE => Ok(Self::DevRev),
-            github::MODULE => Ok(Self::Github),
-            steam::MODULE => Ok(Self::Steam),
-            youtube::MODULE => Ok(Self::Youtube),
-            strava::MODULE => Ok(Self::Strava),
-            _ => Err(StorageError::Backend.into()),
-        }
+        Self::for_module(&column::<String>(row, "provider")?)
+            .ok_or_else(|| StorageError::Backend.into())
+    }
+
+    pub(crate) fn for_module(module: &str) -> Option<Self> {
+        Some(match module {
+            spotify::MODULE => Self::Spotify,
+            playstation::MODULE => Self::PlayStation,
+            "google_calendar" => Self::GoogleCalendar,
+            "gmail" => Self::Gmail,
+            devrev::MODULE => Self::DevRev,
+            github::MODULE => Self::Github,
+            steam::MODULE => Self::Steam,
+            youtube::MODULE => Self::Youtube,
+            strava::MODULE => Self::Strava,
+            _ => return None,
+        })
     }
 }
 
@@ -367,6 +376,7 @@ impl ConnectionService {
             [tenant.into(), provider.module().into(), account_id.clone().into()],
         )).await.map_err(backend)?;
 
+        let (resource, rule) = provider.storage_policy();
         let instance = match prior.as_ref() {
             Some(row) if column::<bool>(row, "active")? => column(row, "instance_id")?,
             _ => self
@@ -375,7 +385,7 @@ impl ConnectionService {
                     &tx,
                     tenant,
                     provider.module(),
-                    &[Grant::read_write(provider.resource())],
+                    &[Grant::from_rule(resource, &rule)],
                 )
                 .await?
                 .instance_id(),

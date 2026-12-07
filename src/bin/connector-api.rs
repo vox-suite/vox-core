@@ -16,7 +16,9 @@ use vox_connections::providers::{
 };
 use vox_core::{
     StorageHost,
+    agent::{Agent, AgentError},
     connections::{ConnectionError, ConnectionService, OAuthLink, Provider},
+    policy::{Rule, TopologyEdge},
 };
 
 #[path = "connector-api/activity_socket.rs"]
@@ -33,6 +35,7 @@ const GOOGLE_CALLBACK: &str = "/v1/connectors/google/callback";
 #[derive(Clone)]
 struct AppState {
     service: Arc<ConnectionService>,
+    agent: Option<Arc<Agent>>,
     auth_client: reqwest::Client,
     auth_user_url: url::Url,
     auth_key: Arc<str>,
@@ -134,6 +137,45 @@ async fn accounts(
         "providers": state.service.provider_availability(),
         "accounts": state.service.account_statuses(tenant).await?,
     })))
+}
+
+async fn topology(
+    State(state): State<AppState>,
+    Tenant(tenant): Tenant,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let mut edges = state.service.storage_edges(tenant).await?;
+    if state.agent.is_some() {
+        edges.push(TopologyEdge::agent_dispatch());
+    }
+    Ok(Json(json!({ "coverage": "partial", "edges": edges })))
+}
+
+#[derive(Deserialize)]
+struct ChatInput {
+    message: String,
+}
+
+async fn agent_chat(
+    State(state): State<AppState>,
+    Tenant(_tenant): Tenant,
+    Json(input): Json<ChatInput>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let agent = state.agent.as_ref().ok_or(ApiError(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "agent_unavailable",
+    ))?;
+    let reply = agent
+        .chat(&input.message, &Rule::agent_dispatch())
+        .await
+        .map_err(|err| match err {
+            AgentError::InvalidMessage => ApiError(StatusCode::BAD_REQUEST, "invalid_message"),
+            AgentError::Denied => ApiError(StatusCode::FORBIDDEN, "agent_denied"),
+            AgentError::Busy => ApiError(StatusCode::SERVICE_UNAVAILABLE, "agent_busy"),
+            AgentError::ToolLimit | AgentError::Upstream => {
+                ApiError(StatusCode::BAD_GATEWAY, "agent_failed")
+            }
+        })?;
+    Ok(Json(json!({ "reply": reply })))
 }
 
 async fn oauth_start(
@@ -330,6 +372,8 @@ fn app(state: AppState) -> Router {
     Router::new()
         .route("/health/ready", get(ready))
         .route("/v1/connector-accounts", get(accounts))
+        .route("/v1/connector-accounts/topology", get(topology))
+        .route("/v1/connector-accounts/agent/chat", post(agent_chat))
         .route("/v1/canvas/activity", get(activity_socket::connect))
         .route("/v1/connector-accounts/{provider}/start", post(oauth_start))
         .route(CALLBACK, get(spotify_callback))
@@ -465,6 +509,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tokio::spawn(Arc::clone(&service).poll_github());
     let state = AppState {
         service,
+        agent: Agent::from_env()?.map(Arc::new),
         auth_user_url,
         auth_key,
         auth_client: reqwest::Client::builder()

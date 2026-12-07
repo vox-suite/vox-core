@@ -183,6 +183,14 @@ async fn create_resource(
             USING (vox_storage.in_scope(tenant_id, instance_id));
         GRANT SELECT, INSERT, UPDATE ON {table} TO vox_storage_runtime"
     )).await.map_err(backend)?;
+    // Module and resource names have passed manifest identifier validation.
+    tx.execute_unprepared(&format!(
+        "CREATE TRIGGER require_delete_grant BEFORE UPDATE OF deleted_at ON {table}
+         FOR EACH ROW EXECUTE FUNCTION vox_storage.require_delete_grant('{module}', '{}')",
+        resource.name,
+    ))
+    .await
+    .map_err(backend)?;
     tx.execute(stmt(
         "INSERT INTO vox_storage.resources (id, module, name, declaration) VALUES ($1, $2, $3, $4)",
         [
