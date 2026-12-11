@@ -42,6 +42,7 @@ ALTER ROLE vox_voice PASSWORD :'bridge_password';
 GRANT vox_storage_runtime TO vox_runtime;
 ALTER TABLE public.voice_sessions ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON public.voice_sessions FROM PUBLIC, anon, authenticated;
+GRANT USAGE ON SCHEMA public TO vox_voice;
 GRANT SELECT, INSERT, UPDATE ON public.voice_sessions TO vox_voice;
 SELECT 'CREATE POLICY vox_voice_service ON public.voice_sessions TO vox_voice USING (true) WITH CHECK (true)'
 WHERE NOT EXISTS (
