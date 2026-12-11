@@ -21,6 +21,14 @@ Each installed connector registers its executable functions on its ModuleSpec. C
 
 The signed-in caller can invoke a registered function at `POST /v1/connector-accounts/{provider}/functions/{function}`. Core resolves the account against the authenticated tenant and the selected provider. Read and format functions use scoped storage. Sync and archive import write through the existing connector jobs. The agent discovers operational sync status for linked accounts and can use GitHub's activity projection when a user selects an account for that message. When a user selects Spotify, the agent can request an inclusive start and exclusive end for Get songs. Core renders the results directly in Vox. The live trace events contain only the registered module and function IDs and the caller path.
 
+## One Database module
+
+The Database node represents Core’s `StorageHost`. This host creates the Supabase Postgres connections and issues scoped storage handles for declared module resources. All connector and feature storage goes through this node. Modules never own database credentials or open a separate SQL database. The account setup client can authenticate users; authentication does not grant a module data access.
+
+Meetings owns its capture operation, workspace contribution, durable record schema, and agent projections. Desktop presents the workspace and operates temporary audio files. The Database module owns each durable record. Register summary and transcript reads separately and check the saved grant at discovery and invocation. A file object is a storage implementation detail; the agent receives a scoped projection.
+
+Desktop holds temporary capture jobs and retries delivery while Core is unavailable. Core upserts each completed snapshot against the capture ID and revision. Desktop discards the job after Core acknowledges the final snapshot. The Meetings library and exports read saved records from Core. The agent reads the named summary or transcript projection rather than the full snapshot.
+
 ## Connect modules
 
 ### Vox Module Contract

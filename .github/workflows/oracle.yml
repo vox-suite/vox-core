@@ -41,6 +41,8 @@ jobs:
           path: shared
           fetch-depth: 0
           persist-credentials: false
+      - name: Check the module storage boundary
+        run: python3 core/deploy/check-module-boundary.py
       - name: Install Rust
         run: rustup default 1.99.1
       - name: Build the release

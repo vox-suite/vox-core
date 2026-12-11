@@ -28,7 +28,7 @@ use vox_connections::{
     },
 };
 
-use crate::{Grant, StorageHost, backend, column, stmt};
+use crate::{StorageHost, backend, column, stmt};
 use credentials::Cipher;
 
 #[derive(Debug, thiserror::Error)]
@@ -202,6 +202,31 @@ pub struct ConnectionService {
 }
 
 impl ConnectionService {
+    pub fn meetings(&self) -> crate::meetings::Meetings<'_> {
+        crate::meetings::Meetings(&self.storage)
+    }
+
+    pub async fn meeting_excerpt(
+        &self,
+        tenant: Uuid,
+        id: Option<Uuid>,
+        view: meeting_access::MeetingView,
+    ) -> Result<crate::meetings::Excerpt> {
+        let spec = crate::modules::spec(crate::meetings::MODULE).ok_or(StorageError::NotFound)?;
+        match view {
+            meeting_access::MeetingView::Summary => {
+                spec.function::<crate::meetings::ReadSummary>()?
+                    .read(self, tenant, id)
+                    .await
+            }
+            meeting_access::MeetingView::Transcript => {
+                spec.function::<crate::meetings::ReadTranscript>()?
+                    .read(self, tenant, id)
+                    .await
+            }
+        }
+    }
+
     pub fn timeline(&self) -> crate::timeline::Timeline<'_> {
         crate::timeline::Timeline::new(&self.storage)
     }
@@ -332,7 +357,6 @@ impl ConnectionService {
         let credentials = Credentials::from_tokens(linked.tokens)?;
         let spec = crate::modules::spec(provider.module()).ok_or(ConnectionError::Unavailable)?;
         self.storage.provision(&spec.manifest()).await?;
-        let grants: Vec<Grant> = spec.storage.iter().map(Grant::from_access).collect();
 
         let tx = self.storage.admin.begin().await.map_err(backend)?;
         let account_id = linked.account.id;
@@ -359,7 +383,7 @@ impl ConnectionService {
             Some(row) if column::<bool>(row, "active")? => column(row, "instance_id")?,
             _ => self
                 .storage
-                .grant_in(&tx, tenant, provider.module(), &grants)
+                .grant_installed_module_in(&tx, tenant, provider.module())
                 .await?
                 .instance_id(),
         };

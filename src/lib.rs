@@ -2,6 +2,7 @@ pub mod activity;
 pub mod agent;
 mod changes;
 pub mod connections;
+pub mod meetings;
 pub mod module_links;
 pub mod modules;
 pub mod policy;
@@ -91,6 +92,18 @@ impl StorageHost {
         Ok(storage)
     }
 
+    /// Create a module scope from the installed contract, never from a caller's requested permissions.
+    pub(crate) async fn grant_installed_module_in(
+        &self,
+        tx: &DatabaseTransaction,
+        tenant: Uuid,
+        module: &str,
+    ) -> Result<ScopedStorage> {
+        let spec = modules::spec(module).ok_or(StorageError::NotFound)?;
+        let grants: Vec<_> = spec.storage.iter().map(Grant::from_access).collect();
+        self.grant_in(tx, tenant, module, &grants).await
+    }
+
     async fn grant_in(
         &self,
         tx: &DatabaseTransaction,
@@ -107,7 +120,7 @@ impl StorageHost {
         for grant in grants {
             let rule = grant.storage_rule(module);
             if rule.operations().is_empty()
-                || (grant.delete && !rule.allows(Operation::Delete))
+                || rule.operations() != grant.rule().operations()
                 || !resources.insert(&grant.resource)
             {
                 return Err(StorageError::Invalid("invalid resource grants".into()));

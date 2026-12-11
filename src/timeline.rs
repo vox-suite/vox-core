@@ -10,7 +10,7 @@ use vox_connections::{
 
 use crate::policy::Operation;
 use crate::provisioning::{registered, resource_lock};
-use crate::{Grant, ScopedStorage, StorageHost, backend, column, stmt};
+use crate::{ScopedStorage, StorageHost, backend, column, stmt};
 
 pub const MODULE: &str = "timeline";
 pub const RESOURCE: &str = "events";
@@ -271,9 +271,7 @@ impl<'a> Timeline<'a> {
             tx.commit().await.map_err(backend)?;
             return self.0.open(tenant, instance).await;
         }
-        let spec = crate::modules::spec(MODULE).ok_or(StorageError::NotFound)?;
-        let grants: Vec<_> = spec.storage.iter().map(Grant::from_access).collect();
-        let scope = self.0.grant_in(&tx, tenant, MODULE, &grants).await?;
+        let scope = self.0.grant_installed_module_in(&tx, tenant, MODULE).await?;
         tx.commit().await.map_err(backend)?;
         Ok(scope)
     }

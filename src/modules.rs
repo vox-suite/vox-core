@@ -1,4 +1,4 @@
-use std::sync::LazyLock;
+use std::{collections::HashSet, sync::LazyLock};
 
 use vox_connections::{
     ACTIVITY_SCHEMA, Export, Input, Manifest, ModuleKind, ModuleSpec, ServiceAccess,
@@ -96,21 +96,19 @@ static CATALOG: LazyLock<Vec<ModuleSpec>> = LazyLock::new(|| {
         service(
             "database",
             "Database",
-            "Stores tenant-scoped module records",
+            "Owns the Supabase connection and supplies tenant-scoped storage to modules",
         ),
         timeline,
-        ModuleSpec::new(
-            Manifest {
-                module: "meetings".into(),
-                resources: vec![],
-            },
-            "Meetings",
-            "Control agent access to local meeting summaries and transcripts",
-            ModuleKind::Module,
-        ),
+        crate::meetings::spec(),
     ];
     specs.extend(Provider::ALL.map(Provider::module_spec));
+    let mut module_ids = HashSet::new();
     for spec in &specs {
+        assert!(
+            module_ids.insert(spec.id.as_str()),
+            "duplicate module {}",
+            spec.id
+        );
         spec.validate()
             .unwrap_or_else(|error| panic!("invalid module {}: {error}", spec.id));
     }
@@ -161,6 +159,8 @@ pub fn module_catalog(
             } else if spec.id == crate::timeline::MODULE {
                 edges.push(TopologyEdge::module_functions(crate::timeline::MODULE));
                 crate::timeline::capabilities()
+            } else if spec.id == crate::meetings::MODULE {
+                serde_json::to_value(spec.functions).expect("meeting functions are serializable")
             } else {
                 crate::agent::capabilities(&spec.id).into()
             };

@@ -391,11 +391,81 @@ async fn set_meeting_access(
 }
 
 #[derive(Deserialize)]
+struct MeetingPage {
+    offset: Option<u32>,
+    limit: Option<u32>,
+}
+
+async fn list_meetings(
+    State(state): State<AppState>,
+    Tenant(tenant): Tenant,
+    Query(page): Query<MeetingPage>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    Ok(Json(
+        state
+            .service
+            .meetings()
+            .list(tenant, page.offset.unwrap_or(0), page.limit.unwrap_or(20))
+            .await
+            .map_err(ConnectionError::from)?,
+    ))
+}
+
+async fn get_meeting(
+    State(state): State<AppState>,
+    Tenant(tenant): Tenant,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    Ok(Json(
+        state
+            .service
+            .meetings()
+            .get(tenant, id)
+            .await
+            .map_err(ConnectionError::from)?,
+    ))
+}
+
+async fn save_meeting(
+    State(state): State<AppState>,
+    Tenant(tenant): Tenant,
+    Json(capture): Json<vox_core::meetings::Capture>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .service
+        .meetings()
+        .save(tenant, capture)
+        .await
+        .map_err(ConnectionError::from)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn meeting_excerpt(
+    State(state): State<AppState>,
+    Tenant(tenant): Tenant,
+    Json(input): Json<MeetingLookup>,
+) -> Result<Json<vox_core::meetings::Excerpt>, ApiError> {
+    Ok(Json(
+        state
+            .service
+            .meeting_excerpt(tenant, input.meeting_id, input.view)
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MeetingLookup {
+    meeting_id: Option<Uuid>,
+    view: MeetingView,
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MeetingQuestion {
     view: MeetingView,
     question: String,
-    context: String,
+    meeting_id: Option<Uuid>,
 }
 
 async fn ask_meeting(
@@ -404,20 +474,16 @@ async fn ask_meeting(
     Json(input): Json<MeetingQuestion>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let identity = state.service.agent_identity(tenant).await?;
-    if !state
+    let context = state
         .service
-        .meeting_access(tenant)
-        .await?
-        .allows(input.view)
-    {
-        return Err(ApiError(StatusCode::FORBIDDEN, "meeting_access_disabled"));
-    }
+        .meeting_excerpt(tenant, input.meeting_id, input.view)
+        .await?;
     let agent = state.agent.as_ref().ok_or(ApiError(
         StatusCode::SERVICE_UNAVAILABLE,
         "agent_unavailable",
     ))?;
     let reply = agent
-        .meeting_reply(&identity, &input.question, &input.context)
+        .meeting_reply(&identity, &input.question, context.text())
         .await
         .map_err(agent_error)?;
     Ok(Json(json!({ "reply": reply })))
@@ -719,6 +785,20 @@ fn app(state: AppState) -> Router {
         )
         .route("/v1/connector-accounts/meetings/ask", post(ask_meeting))
         .route(
+            "/v1/connector-accounts/meetings/records",
+            get(list_meetings)
+                .post(save_meeting)
+                .layer(DefaultBodyLimit::max(20 * 1024 * 1024)),
+        )
+        .route(
+            "/v1/connector-accounts/meetings/records/{id}",
+            get(get_meeting),
+        )
+        .route(
+            "/v1/connector-accounts/meetings/excerpt",
+            post(meeting_excerpt),
+        )
+        .route(
             "/v1/connector-accounts/meetings/analyze",
             post(analyze_meeting).layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
         )
@@ -880,6 +960,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let storage = connect_storage(&admin, &runtime).await?;
     vox_core::timeline::Timeline::initialize(&storage).await?;
+    vox_core::meetings::Meetings::initialize(&storage).await?;
     storage.provision(&github::manifest()).await?;
     storage.provision(&devrev::manifest()).await?;
     let service = Arc::new(
