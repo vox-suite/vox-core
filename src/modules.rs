@@ -99,6 +99,15 @@ static CATALOG: LazyLock<Vec<ModuleSpec>> = LazyLock::new(|| {
             "Stores tenant-scoped module records",
         ),
         timeline,
+        ModuleSpec::new(
+            Manifest {
+                module: "meetings".into(),
+                resources: vec![],
+            },
+            "Meetings",
+            "Control agent access to local meeting summaries and transcripts",
+            ModuleKind::Module,
+        ),
     ];
     specs.extend(Provider::ALL.map(Provider::module_spec));
     for spec in &specs {

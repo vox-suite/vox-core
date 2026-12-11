@@ -1,5 +1,6 @@
 use std::{collections::HashMap, env, sync::Arc, time::Duration};
 use vox_core::connections::agent_identity::AgentIdentity;
+use vox_core::connections::meeting_access::{MeetingAccess, MeetingAccessUpdate, MeetingView};
 
 use axum::{
     Json, Router,
@@ -366,6 +367,76 @@ async fn voice_reply(
     Ok(Json(json!({"reply":reply})))
 }
 
+async fn get_meeting_access(
+    State(state): State<AppState>,
+    Tenant(tenant): Tenant,
+) -> Result<Json<MeetingAccess>, ApiError> {
+    Ok(Json(state.service.meeting_access(tenant).await?))
+}
+
+async fn set_meeting_access(
+    State(state): State<AppState>,
+    Tenant(tenant): Tenant,
+    Json(access): Json<MeetingAccessUpdate>,
+) -> Result<Json<MeetingAccess>, ApiError> {
+    if access.summary.is_none() && access.transcript.is_none() {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "empty_meeting_access_update",
+        ));
+    }
+    Ok(Json(
+        state.service.set_meeting_access(tenant, access).await?,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MeetingQuestion {
+    view: MeetingView,
+    question: String,
+    context: String,
+}
+
+async fn ask_meeting(
+    State(state): State<AppState>,
+    Tenant(tenant): Tenant,
+    Json(input): Json<MeetingQuestion>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let identity = state.service.agent_identity(tenant).await?;
+    if !state
+        .service
+        .meeting_access(tenant)
+        .await?
+        .allows(input.view)
+    {
+        return Err(ApiError(StatusCode::FORBIDDEN, "meeting_access_disabled"));
+    }
+    let agent = state.agent.as_ref().ok_or(ApiError(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "agent_unavailable",
+    ))?;
+    let reply = agent
+        .meeting_reply(&identity, &input.question, &input.context)
+        .await
+        .map_err(agent_error)?;
+    Ok(Json(json!({ "reply": reply })))
+}
+
+async fn analyze_meeting(
+    State(state): State<AppState>,
+    Tenant(_): Tenant,
+    Json(input): Json<vox_shared::meetings::AnalysisRequest>,
+) -> Result<Json<vox_shared::meetings::AnalysisResponse>, ApiError> {
+    let agent = state.agent.as_ref().ok_or(ApiError(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "agent_unavailable",
+    ))?;
+    Ok(Json(
+        agent.analyze_meeting(&input).await.map_err(agent_error)?,
+    ))
+}
+
 async fn agent_chat(
     State(state): State<AppState>,
     Tenant(tenant): Tenant,
@@ -642,6 +713,15 @@ fn app(state: AppState) -> Router {
             get(get_identity).post(save_identity),
         )
         .route("/v1/connector-accounts/agent/chat", post(agent_chat))
+        .route(
+            "/v1/connector-accounts/meetings/access",
+            get(get_meeting_access).post(set_meeting_access),
+        )
+        .route("/v1/connector-accounts/meetings/ask", post(ask_meeting))
+        .route(
+            "/v1/connector-accounts/meetings/analyze",
+            post(analyze_meeting).layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
+        )
         .route(
             "/v1/connector-accounts/module-links",
             get(list_module_links).post(create_module_link),

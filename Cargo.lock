@@ -2731,6 +2731,19 @@ dependencies = [
  "url",
  "uuid",
  "vox-connections",
+ "vox-shared",
+]
+
+[[package]]
+name = "vox-shared"
+version = "0.1.0"
+source = "git+https://github.com/vox-suite/vox-shared.git?rev=7e8528283510b6668dc4a844ae782818e804d04c#7e8528283510b6668dc4a844ae782818e804d04c"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "sha2",
+ "uuid",
 ]
 
 [[package]]

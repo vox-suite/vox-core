@@ -5,6 +5,7 @@ mod daily;
 pub mod desktop_voice;
 mod dispatch;
 mod functions;
+pub mod meeting_access;
 mod oauth_link;
 mod page_checkpoint;
 mod spotify_history;
