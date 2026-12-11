@@ -1,4 +1,5 @@
 use std::{collections::HashMap, env, sync::Arc, time::Duration};
+use vox_core::connections::agent_identity::AgentIdentity;
 
 use axum::{
     Json, Router,
@@ -17,7 +18,7 @@ use vox_connections::providers::{
 use vox_core::{
     StorageHost,
     activity::AgentTrace,
-    agent::{Agent, AgentError, ConnectorTurn},
+    agent::{Agent, AgentError, ConnectorTurn, VoiceExchange},
     connections::{ConnectionError, ConnectionService, OAuthLink, Provider},
     policy::Rule,
 };
@@ -47,6 +48,9 @@ struct AppState {
     auth_key: Arc<str>,
 }
 
+#[path = "connector-api/phone_setup.rs"]
+mod phone_setup;
+
 struct Tenant(Uuid);
 
 #[derive(Deserialize)]
@@ -54,9 +58,12 @@ struct SupabaseUser {
     id: Uuid,
     #[serde(default)]
     is_anonymous: bool,
+    phone: Option<String>,
+    phone_confirmed_at: Option<String>,
+    new_phone: Option<String>,
 }
 
-impl FromRequestParts<AppState> for Tenant {
+impl FromRequestParts<AppState> for SupabaseUser {
     type Rejection = ApiError;
 
     async fn from_request_parts(
@@ -97,7 +104,16 @@ impl FromRequestParts<AppState> for Tenant {
         if user.id.is_nil() || user.is_anonymous {
             return Err(ApiError(StatusCode::UNAUTHORIZED, "sign_in_required"));
         }
-        Ok(Self(user.id))
+        Ok(user)
+    }
+}
+
+impl FromRequestParts<AppState> for Tenant {
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        Ok(Self(
+            SupabaseUser::from_request_parts(parts, state).await?.id,
+        ))
     }
 }
 
@@ -243,6 +259,79 @@ struct ChatInput {
     activity_source: Option<Uuid>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VoiceTurn {
+    #[serde(default)]
+    identity: AgentIdentity,
+    transcript: String,
+    history: Vec<VoiceExchange>,
+}
+
+async fn get_identity(
+    State(state): State<AppState>,
+    Tenant(tenant): Tenant,
+) -> Result<Json<AgentIdentity>, ApiError> {
+    Ok(Json(state.service.agent_identity(tenant).await?))
+}
+
+async fn save_identity(
+    State(state): State<AppState>,
+    Tenant(tenant): Tenant,
+    Json(identity): Json<AgentIdentity>,
+) -> Result<Json<AgentIdentity>, ApiError> {
+    if !identity.valid() {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_agent_name"));
+    }
+    state.service.save_agent_identity(tenant, &identity).await?;
+    Ok(Json(identity))
+}
+
+#[derive(Deserialize)]
+struct Caller {
+    number: String,
+}
+
+async fn phone_identity(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(caller): Json<Caller>,
+) -> Result<Json<AgentIdentity>, ApiError> {
+    require_bridge(&headers)?;
+    Ok(Json(state.service.caller_identity(&caller.number).await?))
+}
+
+fn require_bridge(headers: &axum::http::HeaderMap) -> Result<(), ApiError> {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.strip_prefix("Bearer "));
+    let expected = env::var("VOX_VOICE_SERVICE_TOKEN")
+        .ok()
+        .filter(|s| !s.is_empty());
+    if expected.is_none() || token != expected.as_deref() {
+        return Err(ApiError(StatusCode::UNAUTHORIZED, "bridge_required"));
+    }
+    Ok(())
+}
+
+async fn voice_reply(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(turn): Json<VoiceTurn>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_bridge(&headers)?;
+    let agent = state.agent.as_ref().ok_or(ApiError(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "agent_unavailable",
+    ))?;
+    let reply = agent
+        .voice_reply(&turn.identity, &turn.history, &turn.transcript)
+        .await
+        .map_err(agent_error)?;
+    Ok(Json(json!({"reply":reply})))
+}
+
 async fn agent_chat(
     State(state): State<AppState>,
     Tenant(tenant): Tenant,
@@ -263,15 +352,19 @@ async fn agent_chat(
             },
         )
         .await
-        .map_err(|err| match err {
-            AgentError::InvalidMessage => ApiError(StatusCode::BAD_REQUEST, "invalid_message"),
-            AgentError::Denied => ApiError(StatusCode::FORBIDDEN, "agent_denied"),
-            AgentError::Busy => ApiError(StatusCode::SERVICE_UNAVAILABLE, "agent_busy"),
-            AgentError::ToolLimit | AgentError::Upstream => {
-                ApiError(StatusCode::BAD_GATEWAY, "agent_failed")
-            }
-        })?;
+        .map_err(agent_error)?;
     Ok(Json(json!({ "reply": reply })))
+}
+
+fn agent_error(err: AgentError) -> ApiError {
+    match err {
+        AgentError::InvalidMessage => ApiError(StatusCode::BAD_REQUEST, "invalid_message"),
+        AgentError::Denied => ApiError(StatusCode::FORBIDDEN, "agent_denied"),
+        AgentError::Busy => ApiError(StatusCode::SERVICE_UNAVAILABLE, "agent_busy"),
+        AgentError::ToolLimit | AgentError::Upstream => {
+            ApiError(StatusCode::BAD_GATEWAY, "agent_failed")
+        }
+    }
 }
 
 async fn invoke_connector_function(
@@ -503,6 +596,15 @@ fn app(state: AppState) -> Router {
             "/v1/connector-accounts/{provider}/contract",
             post(save_connector_contract),
         )
+        .route(
+            "/v1/connector-accounts/agent/phone",
+            get(phone_setup::status).post(phone_setup::update),
+        )
+        .route("/internal/voice/identity", post(phone_identity))
+        .route(
+            "/v1/connector-accounts/agent/identity",
+            get(get_identity).post(save_identity),
+        )
         .route("/v1/connector-accounts/agent/chat", post(agent_chat))
         .route(
             "/v1/connector-accounts/module-links",
@@ -535,6 +637,10 @@ fn app(state: AppState) -> Router {
         )
         .route("/v1/connector-accounts/{instance}/sync", post(sync))
         .layer(DefaultBodyLimit::max(12 * 1024))
+        .route(
+            "/internal/voice/reply",
+            post(voice_reply).layer(DefaultBodyLimit::max(256 * 1024)),
+        )
         .route(
             "/v1/connector-accounts/{provider}/import",
             post(import_file).layer(DefaultBodyLimit::max(48 * 1024 * 1024)),

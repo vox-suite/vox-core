@@ -51,3 +51,15 @@ Timeline registers Create timeline entry, Update timeline entry, and Fetch timel
 Agent, Orchestrator, and Model declare their own Invoke relationships. The configured Orchestrator offers registered tools and checks permissions before executing one. A connector function’s model access is declared in the function registry. Legacy-auth Timeline uses the legacy origin. Existing legacy history requires a separate migration to appear in greenfield Timeline.
 
 Timeline declares summary and detail slots. The current connected activity exporters run headlessly. When a module contributes UI, a host renderer should claim a declared slot and enforce its capacity, while using the contributor's scoped output. An in-process Rust adapter is trusted code. A remotely distributed adapter or renderer needs isolation and an explicit capability transport before it can run with tenant data.
+
+## Conversation-only phone calls
+
+Bridge owns Twilio media and the two AssemblyAI sockets. It greets the caller immediately after the sockets connect, forwards 60 ms batches of native 8 kHz μ-law audio to STT, and submits a final transcript to Core. Core applies the Vox phone personality and invokes its configured model with no tools. Bridge sends the completed reply to TTS. A partial transcript interrupts pending inference and clears playback. Up to four fully played exchanges stay in memory for that call. Twilio playback marks determine which replies enter context.
+
+Bridge uses the private Compose URL in `VOX_CORE_VOICE_URL` for `POST /internal/voice/reply`. Both services need the same `VOX_VOICE_SERVICE_TOKEN`. Oracle's configuration renderer reads that secret from Secret Manager. Core also needs `VOX_AGENT_MODEL` and its provider credential. Caller transcripts, identity, and connector permissions are separate from the service credential. This route uses no tenant storage.
+
+The processing stages follow the [Pipecat pipeline](https://docs.pipecat.ai/pipecat/learn/pipeline). Interruption and final-turn handling follow the distinction in [LiveKit's turn guide](https://docs.livekit.io/agents/logic/turns/).
+
+### Agent Identity
+
+The Connections canvas exposes an Agent Identity node with a display name, persona preset and AssemblyAI speaking voice. Core persists one identity per authenticated account. Desktop agent turns use that account’s name and persona. In Agent Identity → Phone calls, a signed-in user can add or change their Supabase account phone using SMS verification. This requires the project’s phone provider to be configured. The number is used only to select presentation on an incoming call. For phone calls, Bridge extracts the originating number from the signed Twilio webhook. Core matches it to one active Supabase user with a confirmed phone and returns that user's presentation settings. Each Bridge and Core replica using the same account database sees the same settings. The profile travels with the call start and applies to its greeting, TTS socket, and turns, even when a different Bridge replica accepts the media stream. Missing, unconfirmed, or ambiguous numbers get the Vox default. Caller ID grants no account access or tools.

@@ -1,3 +1,4 @@
+use crate::connections::agent_identity::AgentIdentity;
 use std::{env, sync::Arc, time::Duration};
 
 use chrono::{DateTime, Utc};
@@ -45,6 +46,15 @@ const MAX_RESPONSE_BYTES: usize = 32_768;
 const MAX_TOOL_ROUNDS: usize = 2;
 const TURN_TIMEOUT: Duration = Duration::from_secs(30);
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VoiceExchange {
+    pub user: String,
+    pub assistant: String,
+}
+
+const VOICE_PERSONALITY: &str = "You are speaking on the phone. Lead with the answer in one or two short spoken sentences. Use contractions and everyday words. Ask one focused question when clarification would help. Skip markdown and stage directions. You can only have a conversation. You have no account data or ability to take actions.";
+
 pub struct Agent {
     client: reqwest::Client,
     model: String,
@@ -57,6 +67,7 @@ pub struct ConnectorTurn<'a> {
     service: &'a Arc<ConnectionService>,
     tenant: Uuid,
     tools: Vec<(Provider, ConnectorFunction, Option<Uuid>)>,
+    identity: AgentIdentity,
 }
 
 impl<'a> ConnectorTurn<'a> {
@@ -110,6 +121,7 @@ impl<'a> ConnectorTurn<'a> {
             })
             .collect();
         Ok(Self {
+            identity: service.agent_identity(tenant).await?,
             service,
             tenant,
             tools,
@@ -163,6 +175,49 @@ impl Agent {
         })
     }
 
+    pub async fn voice_reply(
+        &self,
+        identity: &AgentIdentity,
+        history: &[VoiceExchange],
+        transcript: &str,
+    ) -> Result<String, AgentError> {
+        authorize_dispatch(&Rule::agent_dispatch())?;
+        let valid = |text: &str| !text.trim().is_empty() && text.len() <= MAX_MESSAGE_BYTES;
+        if !identity.valid()
+            || !valid(transcript)
+            || history.len() > 4
+            || history
+                .iter()
+                .any(|pair| !valid(&pair.user) || !valid(&pair.assistant))
+        {
+            return Err(AgentError::InvalidMessage);
+        }
+        let _permit = self.turns.try_acquire().map_err(|_| AgentError::Busy)?;
+        let mut messages = vec![
+            json!({"role":"system","content":format!("{} {VOICE_PERSONALITY}", identity.instruction())}),
+        ];
+        for pair in history {
+            messages.push(json!({"role":"user", "content":pair.user}));
+            messages.push(json!({"role":"assistant", "content":pair.assistant}));
+        }
+        messages.push(json!({"role":"user", "content":transcript}));
+        let result = self.complete(&messages, &[]).await?;
+        let [choice] = result.choices.as_slice() else {
+            return Err(AgentError::Upstream);
+        };
+        if choice.finish_reason != "stop" || !choice.message.tool_calls.is_empty() {
+            return Err(AgentError::Upstream);
+        }
+        choice
+            .message
+            .content
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| valid(s))
+            .map(str::to_owned)
+            .ok_or(AgentError::Upstream)
+    }
+
     pub async fn chat(
         &self,
         message: &str,
@@ -191,7 +246,11 @@ impl Agent {
         connectors: Option<&ConnectorTurn<'_>>,
         mut trace: impl FnMut(AgentTrace),
     ) -> Result<String, AgentError> {
-        let mut messages = vec![json!({"role": "user", "content": message})];
+        let mut messages = Vec::new();
+        if let Some(turn) = connectors {
+            messages.push(json!({"role":"system","content":turn.identity.instruction()}));
+        }
+        messages.push(json!({"role": "user", "content": message}));
         let tools: Vec<_> = TOOLS
             .iter()
             .map(|tool| tool_schema(tool.name, tool.description, false))
@@ -257,18 +316,27 @@ impl Agent {
             "model": self.model,
             "messages": messages,
             "max_completion_tokens": 1024,
-            "tools": tools,
         });
+        if !tools.is_empty() {
+            request["tools"] = json!(tools);
+        }
         if self.model.starts_with("gemini-") {
             request["reasoning_effort"] = "minimal".into();
-            for tool in request["tools"].as_array_mut().into_iter().flatten() {
+            for tool in request
+                .get_mut("tools")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
                 if let Some(function) = tool["function"].as_object_mut() {
                     function.remove("strict");
                 }
             }
         } else {
             request["store"] = false.into();
-            request["parallel_tool_calls"] = false.into();
+            if !tools.is_empty() {
+                request["parallel_tool_calls"] = false.into();
+            }
         }
         let mut response = self
             .client
@@ -527,6 +595,54 @@ mod tests {
                 "id": "call_test", "type": "function", "function": { "name": name, "arguments": args }
             }] }
         }] })
+    }
+
+    #[tokio::test]
+    async fn phone_turns_send_only_dialogue_and_never_execute_tools() {
+        let (mut agent, model, server) = mock_model([
+            json!({"choices":[{"finish_reason":"stop","message":{"content":"Try the blue one."}}]}),
+            tool_request(TIME_TOOL, "{}"),
+        ])
+        .await;
+        agent.model = "gemini-fixture".into();
+        let identity: AgentIdentity = serde_json::from_value(
+            json!({"name":"Milo","voice":"aai-peter","persona":"clever_child"}),
+        )
+        .unwrap();
+        let history = [VoiceExchange {
+            user: "Which colour?".into(),
+            assistant: "Blue or green.".into(),
+        }];
+        assert_eq!(
+            agent
+                .voice_reply(&identity, &history, "Pick one.")
+                .await
+                .unwrap(),
+            "Try the blue one."
+        );
+        assert!(matches!(
+            agent
+                .voice_reply(&AgentIdentity::default(), &[], "Check the time.")
+                .await,
+            Err(AgentError::Upstream)
+        ));
+        let requests = &model.lock().unwrap().requests;
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.get("tools").is_none())
+        );
+        assert_eq!(
+            requests[0]["messages"],
+            json!([
+                {"role":"system","content":format!("{} {VOICE_PERSONALITY}", identity.instruction())},
+                {"role":"user","content":"Which colour?"},
+                {"role":"assistant","content":"Blue or green."},
+                {"role":"user","content":"Pick one."},
+            ])
+        );
+        server.abort();
     }
 
     #[tokio::test]

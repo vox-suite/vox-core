@@ -91,6 +91,7 @@ def main(destination):
         "VOX_CONNECTOR_KEY": keys["VOX_CONNECTOR_KEY"],
         "VOX_SUPABASE_URL": auth_url,
         "VOX_SUPABASE_ANON_KEY": os.environ["VOX_SUPABASE_ANON_KEY"],
+        "VOX_VOICE_SERVICE_TOKEN": secret("VOX_VOICE_SERVICE_TOKEN"),
         "VOX_BRIDGE_HOST": os.environ["VOX_BRIDGE_HOST"],
         "TWILIO_AUTH_TOKEN": secret("TWILIO_AUTH_TOKEN"),
         "ASSEMBLY_AI_API_KEY": secret("ASSEMBLYAI_API_KEY"),

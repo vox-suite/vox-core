@@ -34,6 +34,7 @@ services:
     environment:
       VOX_STORAGE_ADMIN_URL: ${VOX_STORAGE_ADMIN_URL:-postgres://postgres:${VOX_DB_PASSWORD:-}@db/postgres}
       VOX_STORAGE_RUNTIME_URL: ${VOX_STORAGE_RUNTIME_URL:-postgres://vox_runtime:${VOX_RUNTIME_PASSWORD:?}@db/postgres}
+      VOX_VOICE_SERVICE_TOKEN: ${VOX_VOICE_SERVICE_TOKEN:?}
       VOX_CONNECTOR_BIND: 0.0.0.0:8787
       VOX_SUPABASE_URL: ${VOX_SUPABASE_URL:?}
       VOX_SUPABASE_ANON_KEY: ${VOX_SUPABASE_ANON_KEY:?}
@@ -57,6 +58,8 @@ services:
     environment:
       DATABASE_URL: ${VOX_BRIDGE_DATABASE_URL:-postgres://vox_voice:${VOX_BRIDGE_PASSWORD:?}@db/postgres}
       VOX_POSTGRES_CA_FILE: ${VOX_POSTGRES_CA_FILE:-}
+      VOX_CORE_VOICE_URL: http://core:8787/internal/voice/reply
+      VOX_VOICE_SERVICE_TOKEN: ${VOX_VOICE_SERVICE_TOKEN:?}
       VOX_BRIDGE_BIND: 0.0.0.0:8080
       VOX_BRIDGE_URL: ${VOX_BRIDGE_HOST:?}
       TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN:?}

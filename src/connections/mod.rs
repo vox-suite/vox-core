@@ -1,3 +1,4 @@
+pub mod agent_identity;
 mod contract;
 mod credentials;
 mod daily;

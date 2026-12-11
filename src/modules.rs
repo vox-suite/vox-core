@@ -29,6 +29,11 @@ static CATALOG: LazyLock<Vec<ModuleSpec>> = LazyLock::new(|| {
         ..Setup::OAUTH
     });
     agent.service_access.push(ServiceAccess {
+        target: "agent_identity",
+        operation: ServiceOperation::Invoke,
+        purpose: "Load the agent identity for this conversation",
+    });
+    agent.service_access.push(ServiceAccess {
         target: "orchestrator",
         operation: ServiceOperation::Invoke,
         purpose: "Dispatch registered agent tools",
@@ -81,6 +86,11 @@ static CATALOG: LazyLock<Vec<ModuleSpec>> = LazyLock::new(|| {
     ];
     let mut specs = vec![
         agent,
+        service(
+            "agent_identity",
+            "Agent Identity",
+            "Choose the agent name, persona, and speaking voice",
+        ),
         orchestrator,
         service("model", "Model", "Completes bounded agent turns"),
         service(
