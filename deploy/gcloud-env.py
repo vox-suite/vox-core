@@ -94,6 +94,7 @@ def main(destination):
         "VOX_VOICE_SERVICE_TOKEN": secret("VOX_VOICE_SERVICE_TOKEN"),
         "VOX_BRIDGE_HOST": os.environ["VOX_BRIDGE_HOST"],
         "TWILIO_AUTH_TOKEN": secret("TWILIO_AUTH_TOKEN"),
+        "JEV_API_KEY": secret("JEV_API_KEY"),
         "ASSEMBLY_AI_API_KEY": secret("ASSEMBLYAI_API_KEY"),
     })
     write_env(destination / "core.env", provider)

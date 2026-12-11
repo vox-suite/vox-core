@@ -24,6 +24,11 @@ for repo in core bridge; do
   context=$(mktemp -d)
   trap 'rm -rf "$context"' EXIT
   cp -R "${!repo}/src" "${!repo}/Cargo.toml" "${!repo}/Cargo.lock" "$context"
+  mkdir "$context/git-deps"
+  if [[ $repo == bridge ]]; then
+    test "$(git -C "$shared" rev-parse HEAD)" = "$bridge_shared_rev"
+    git -C "$shared" bundle create "$context/git-deps/vox-shared.bundle" HEAD
+  fi
   docker build --platform "$platform" -f "$core/deploy/Dockerfile" --build-arg "BIN=$bin" -t "vox-$repo:$rev-$arch" "$context"
   rm -rf "$context"
   trap - EXIT

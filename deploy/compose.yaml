@@ -63,6 +63,7 @@ services:
       VOX_BRIDGE_BIND: 0.0.0.0:8080
       VOX_BRIDGE_URL: ${VOX_BRIDGE_HOST:?}
       TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN:?}
+      JEV_API_KEY: ${JEV_API_KEY:-}
       ASSEMBLY_AI_API_KEY: ${ASSEMBLY_AI_API_KEY:?}
     volumes:
       - ./supabase-ca.crt:/bundle/supabase-ca.crt:ro

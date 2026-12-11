@@ -31,7 +31,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: vox-suite/vox-bridge
-          ref: 4e180afafb57a761ae26c6b5ad4e700604e33075
+          ref: acdf323e16086ea14dbde803f2bafb145ade43e2
           path: bridge
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -39,6 +39,7 @@ jobs:
           repository: vox-suite/vox-shared
           ref: 7e8528283510b6668dc4a844ae782818e804d04c
           path: shared
+          fetch-depth: 0
           persist-credentials: false
       - name: Install Rust
         run: rustup default 1.99.1
