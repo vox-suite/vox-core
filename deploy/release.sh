@@ -20,12 +20,14 @@ compose() {
 }
 
 gzip -dc "$bundle/images.tar.gz" | docker load
-policy_migration=20261207000500_timeline_module.sql
 policy_upgrade=false
-if [[ -n "$previous" && -f "$bundle/migrations/$policy_migration" && ! -f "$previous/migrations/$policy_migration" ]]; then
-  policy_upgrade=true
-  compose "$previous" stop core
-fi
+for migration in 20261207000500_timeline_module.sql 20261211000200_replay_calendar_cancellations.sql; do
+  if [[ -n "$previous" && -f "$bundle/migrations/$migration" && ! -f "$previous/migrations/$migration" ]]; then
+    policy_upgrade=true
+    compose "$previous" stop core
+    break
+  fi
+done
 if compose "$bundle" up -d --wait --wait-timeout 150 &&
    python3 "$bundle/smoke.py" \
      --core "http://$(compose "$bundle" port core 8787)" \

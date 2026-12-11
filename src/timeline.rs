@@ -4,8 +4,8 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use uuid::{Uuid, uuid};
 use vox_connections::{
-    Create, Data, Delete, Field, FieldType, Manifest, Resource, Result, SourceOrder, Storage,
-    StorageError, Update, Upsert,
+    ActivityChange, Create, Data, Delete, Field, FieldType, Manifest, Resource, Result,
+    SourceOrder, Storage, StorageError, Update, Upsert,
 };
 
 use crate::policy::Operation;
@@ -30,8 +30,9 @@ pub const ACTIVITY_SCHEMA: &str = "timeline.activity.v1";
 const GROUP: Uuid = uuid!("2c37ca76-c143-4d7f-a5c2-5e0aef2771f5");
 const EVENT_TYPE: Uuid = uuid!("7bf861d1-5457-43e0-bc29-31c49700302a");
 const CATEGORY: &str = "activity";
+const SCHEMA_VERSION: i32 = 2;
 const VISIBLE: &str = "tenant_id = $1 AND instance_id = $2 AND deleted_at IS NULL
-    AND (f_input_link IS NULL OR $3::jsonb ? f_input_link::text)";
+    AND f_source_withdrawn IS NOT TRUE AND (f_input_link IS NULL OR $3::jsonb ? f_input_link::text)";
 
 pub fn manifest() -> Manifest {
     let fields = [
@@ -46,12 +47,13 @@ pub fn manifest() -> Manifest {
         ("source_module", FieldType::Text, false),
         ("source_instance", FieldType::Id, false),
         ("source_record", FieldType::Id, false),
+        ("source_withdrawn", FieldType::Boolean, false),
     ];
     Manifest {
         module: MODULE.into(),
         resources: vec![Resource {
             name: RESOURCE.into(),
-            version: 1,
+            version: SCHEMA_VERSION,
             provider_keys: true,
             fields: fields
                 .into_iter()
@@ -486,7 +488,7 @@ impl<'a> Timeline<'a> {
                 RESOURCE,
                 Create {
                     operation_id: Uuid::new_v4(),
-                    schema_version: 1,
+                    schema_version: SCHEMA_VERSION,
                     data: data(json!({
                         "title": validated_title(&input.title)?, "summary": input.summary,
                         "occurred_at": input.occurred_at, "ended_at": input.ended_at,
@@ -562,6 +564,9 @@ impl<'a> Timeline<'a> {
             .get(RESOURCE, id)
             .await?
             .ok_or(StorageError::NotFound)?;
+        if record.data.get("source_withdrawn") == Some(&Value::Bool(true)) {
+            return Err(StorageError::NotFound);
+        }
         if let Some(link) = record.data.get("input_link").and_then(Value::as_str) {
             let link = link.parse::<Uuid>().map_err(|_| StorageError::Backend)?;
             if !allowed_links.contains(&link) {
@@ -585,22 +590,11 @@ impl<'a> Timeline<'a> {
         &self,
         projection: crate::module_links::Projection<'_>,
     ) -> Result<()> {
-        let title = projection
-            .data
-            .get("title")
-            .and_then(Value::as_str)
-            .ok_or_else(|| StorageError::Invalid("activity title is required".into()))?;
-        let occurred_at: DateTime<Utc> = projection
-            .data
-            .get("occurred_at")
-            .and_then(Value::as_str)
-            .and_then(|time| time.parse().ok())
-            .ok_or_else(|| StorageError::Invalid("activity timestamp is invalid".into()))?;
-        let mut metadata = projection.data.clone();
-        metadata.remove("title");
-        metadata.remove("occurred_at");
+        let (source, activity) = match projection.change {
+            ActivityChange::Upsert(record) => (record.receipt, Some(record.data)),
+            ActivityChange::Withdraw(receipt) => (receipt, None),
+        };
         let scope = self.scope(projection.tenant).await?;
-        let source = projection.receipt;
         let link = projection.link_id;
         let source_module = projection.source_module;
         let reference = &source.source;
@@ -608,6 +602,23 @@ impl<'a> Timeline<'a> {
             "{link}:{}:{}:{}",
             reference.instance_id, reference.resource, reference.record_id
         );
+        let Some(mut metadata) = activity else {
+            return scope
+                .withdraw_timeline_projection(provider_key, source.revision)
+                .await;
+        };
+        let title = metadata
+            .remove("title")
+            .ok_or_else(|| invalid("activity title is required"))?;
+        let title = title
+            .as_str()
+            .ok_or_else(|| invalid("activity title is required"))?;
+        let occurred_at: DateTime<Utc> = metadata
+            .remove("occurred_at")
+            .as_ref()
+            .and_then(Value::as_str)
+            .and_then(|time| time.parse().ok())
+            .ok_or_else(|| invalid("activity timestamp is invalid"))?;
         let summary = metadata
             .get("description")
             .and_then(Value::as_str)
@@ -623,8 +634,9 @@ impl<'a> Timeline<'a> {
                 Some(summary)
             });
         let result = scope.upsert(RESOURCE, Upsert {
-            schema_version: 1, provider_key,
-                    order: SourceOrder::Revision(source.revision),
+            schema_version: SCHEMA_VERSION,
+            provider_key,
+            order: SourceOrder::Revision(source.revision),
             data: data(json!({
                 "title": validated_title(title)?, "occurred_at": occurred_at, "time_precision": "second",
                 "summary": summary, "content_json": json!(metadata).to_string(),
@@ -776,12 +788,14 @@ mod tests {
                     tenant,
                     link_id: link,
                     source_module: "connector_fixture",
-                    receipt: &source,
-                    data: data(json!({
+                    change: ActivityChange::Upsert(vox_connections::ProjectedRecord {
+                        receipt: source.clone(),
+                        data: data(json!({
                         "title": "Projected event", "occurred_at": occurred_at,
                         "description": "Source notes",
-                    }))
-                    .unwrap(),
+                        }))
+                        .unwrap(),
+                    }),
                 })
                 .await
                 .unwrap();

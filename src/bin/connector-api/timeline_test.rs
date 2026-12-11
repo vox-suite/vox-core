@@ -78,9 +78,15 @@ async fn timeline_projection_depends_on_a_live_owned_export_link() {
         json!([])
     );
 
-    let csv = "Activity ID,Activity Name,Activity Date,Activity Type\n20,Fixture walk,2025-01-02T04:30:00Z,Walk\n";
+    let history = json!([{
+        "products": ["YouTube"],
+        "title": "Watched Fixture watch",
+        "titleUrl": "https://www.youtube.com/watch?v=abcdefghij2",
+        "time": "2025-01-02T04:30:00Z"
+    }])
+    .to_string();
     assert_eq!(
-        post("/strava/import", "writer", json!({"contents": csv}))
+        post("/youtube/import", "writer", json!({"contents": history}))
             .send()
             .await
             .unwrap()
@@ -91,7 +97,7 @@ async fn timeline_projection_depends_on_a_live_owned_export_link() {
         loop {
             let body = read(get("", "writer").send().await.unwrap()).await;
             if let Some(account) = body["accounts"].as_array().unwrap().iter().find(|account| {
-                account["provider"] == "strava" && account["sync_state"] == "succeeded"
+                account["provider"] == "youtube" && account["sync_state"] == "succeeded"
             }) {
                 break account["instance_id"].clone();
             }
@@ -106,7 +112,7 @@ async fn timeline_projection_depends_on_a_live_owned_export_link() {
     );
 
     let link_request = json!({
-        "source": {"module":"strava", "instance_id":instance, "export":"activity"},
+        "source": {"module":"youtube", "instance_id":instance, "export":"activity"},
         "target_module":"timeline", "input":"activity",
     });
     let unauthorized = post("/module-links", "observer", link_request.clone())
@@ -129,13 +135,13 @@ async fn timeline_projection_depends_on_a_live_owned_export_link() {
     assert!(graph["edges"].as_array().unwrap().iter().any(|edge| {
         edge["id"] == link_id
             && edge["from"] == "timeline"
-            && edge["to"] == "strava"
+            && edge["to"] == "youtube"
             && edge["operations"] == json!(["read"])
     }));
     timeout(Duration::from_secs(10), async {
         loop {
             let projected = read(entries("writer").send().await.unwrap()).await;
-            if projected["events"][0]["event"]["title"] == "Fixture walk" {
+            if projected["events"][0]["event"]["title"] == "Fixture watch" {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -152,21 +158,31 @@ async fn timeline_projection_depends_on_a_live_owned_export_link() {
         .bearer_auth("writer").json(&json!({"source":source,"start_at":"2025-01-02T00:00:00Z","end_at":"2025-01-03T00:00:00Z"}))
     };
     assert_eq!(
-        read(scoped_entries("strava").send().await.unwrap()).await["events"][0]["event"]["title"],
-        "Fixture walk"
+        read(scoped_entries("youtube").send().await.unwrap()).await["events"][0]["event"]["title"],
+        "Fixture watch"
     );
     assert_eq!(
         read(scoped_entries("spotify").send().await.unwrap()).await["events"],
         json!([])
     );
 
-    let next_csv = "Activity ID,Activity Name,Activity Date,Activity Type\n21,Fresh activity,2025-01-03T04:30:00Z,Walk\n";
+    let next_history = json!([{
+        "products": ["YouTube"],
+        "title": "Watched Fresh watch",
+        "titleUrl": "https://www.youtube.com/watch?v=abcdefghij3",
+        "time": "2025-01-03T04:30:00Z"
+    }])
+    .to_string();
     assert_eq!(
-        post("/strava/import", "writer", json!({"contents": next_csv}))
-            .send()
-            .await
-            .unwrap()
-            .status(),
+        post(
+            "/youtube/import",
+            "writer",
+            json!({"contents": next_history})
+        )
+        .send()
+        .await
+        .unwrap()
+        .status(),
         StatusCode::ACCEPTED
     );
     timeout(Duration::from_secs(10), async {
@@ -178,7 +194,7 @@ async fn timeline_projection_depends_on_a_live_owned_export_link() {
                 .iter()
                 .map(|row| &row["event"]["title"])
                 .collect();
-            if titles == [&json!("Fresh activity"), &json!("Fixture walk")] {
+            if titles == [&json!("Fresh watch"), &json!("Fixture watch")] {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;

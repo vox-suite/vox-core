@@ -68,8 +68,33 @@ impl ConnectionService {
             "github": self.github.is_some(),
             "steam": self.steam.is_some(),
             "youtube": true,
-            "strava": true,
         })
+    }
+
+    pub(super) async fn provider_statuses(
+        &self,
+        tenant: Uuid,
+        provider: super::Provider,
+        instance: Option<Uuid>,
+    ) -> Result<Vec<vox_connections::StatusSource>> {
+        let rows = self.storage.admin.query_all(stmt(
+            "SELECT a.instance_id, a.last_synced_at,
+                CASE WHEN a.sync_state = 'running' AND a.sync_deadline <= now()
+                    THEN 'failed' ELSE a.sync_state END AS state
+             FROM vox_connectors.accounts a JOIN vox_storage.bindings b USING (tenant_id, instance_id)
+             WHERE a.tenant_id = $1 AND a.provider = $2 AND b.active
+               AND ($3::uuid IS NULL OR a.instance_id = $3) ORDER BY a.account_id",
+            [tenant.into(), provider.module().into(), instance.into()],
+        )).await.map_err(backend)?;
+        rows.iter()
+            .map(|row| {
+                Ok(vox_connections::StatusSource {
+                    instance_id: column(row, "instance_id")?,
+                    state: column(row, "state")?,
+                    last_synced_at: column(row, "last_synced_at")?,
+                })
+            })
+            .collect()
     }
 
     pub async fn account_statuses(&self, tenant: Uuid) -> Result<Vec<AccountStatus>> {
@@ -180,7 +205,7 @@ impl ConnectionService {
                     self.import_records(tenant, instance, provider, &content)
                         .await
                 }
-                None => self.sync(tenant, instance).await,
+                None => self.sync_account(tenant, instance, Some(run)).await,
             }
         })
         .await;
@@ -197,6 +222,9 @@ impl ConnectionService {
             ))) => (Some("reconnect_required"), None),
             Ok(Err(ConnectionError::Provider(ProviderError::RateLimited(_)))) => {
                 (Some("rate_limited"), None)
+            }
+            Ok(Err(ConnectionError::Provider(ProviderError::HistoryGap))) => {
+                (Some("history_gap"), None)
             }
             Ok(Err(ConnectionError::Provider(ProviderError::Authorization))) => {
                 (Some("invalid_input"), None)

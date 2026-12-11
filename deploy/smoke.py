@@ -47,7 +47,7 @@ def verify(core, bridge, test_fixtures):
             "providers": {
                 "spotify": True, "playstation": False, "google_calendar": True,
                 "gmail": True, "devrev": True, "github": True, "steam": True,
-                "youtube": True, "strava": True,
+                "youtube": True,
             },
         }
         setup = json.loads(request(f"{accounts_api}/spotify/start", headers=user, method="POST"))

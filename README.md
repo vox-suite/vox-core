@@ -21,7 +21,7 @@ Apply the Supabase migrations as the database owner. Run `cargo run --locked --b
 
 Set Desktop's `VOX_CONNECTOR_API_URL` to this server, or route `/v1/connector-accounts` and its subpaths to it at Desktop's existing Core origin. Spotify redirects to the connector server. Desktop polls the authenticated setup and account status. Core verifies the Supabase session, resolves the tenant, and isolates each account's sync. Manual sync results and timestamps persist in Postgres.
 
-The credential and pending setup tables remain private to Core. Core schedules daily refreshes for linked GitHub, Spotify, Google Calendar, and DevRev accounts. Disconnect with data removal is tracked separately. Spotify requires deletion of a user's personal data on disconnect before rollout. [Spotify Developer Policy](https://developer.spotify.com/policy)
+The credential and pending setup tables remain private to Core. Core schedules Spotify refreshes every 15 minutes and daily refreshes for linked GitHub, Google Calendar, and DevRev accounts. Spotify pages backward to the previous completed sync and persists progress after each page. Disconnect with data removal is tracked separately. Spotify requires deletion of a user's personal data on disconnect before rollout. [Spotify Developer Policy](https://developer.spotify.com/policy)
 
 ## Connections permissions and Vox Agent
 
@@ -29,13 +29,11 @@ See [the module architecture](docs/module-architecture.md) for connector registr
 
 Desktop reads the authenticated `GET /v1/connector-accounts/topology` endpoint for effective permission edges. The response labels this slice as partial while other Vox runtimes move onto the shared policy. Spotify's playback handle has read and write permissions. Deleting a record requires a separate grant.
 
-Set `VOX_AGENT_MODEL` and the server-side `OPENAI_API_KEY` to enable the Vox Agent text entry point and its Orchestrator edge. The first tool reads the server clock. Agent dispatch receives no connector data.
+Set `VOX_AGENT_MODEL` and the server-side `OPENAI_API_KEY` to enable the Vox Agent text entry point and its Orchestrator edge. Agent discovers the connector functions permitted by the saved contract. Selecting a GitHub account enables its activity projection. Selecting Spotify enables a date-range query whose results Core displays directly.
 
 ## Calendar, Gmail, and DevRev accounts
 
-Google Calendar uses read-only event access and the primary calendar. Gmail
-uses metadata access and fetches recent message subjects, senders, timestamps,
-and labels. Configure the Google OAuth application with the redirect
+Google Calendar pages through the primary calendar's sync window. A cancellation withdraws the linked Timeline entry, and a later confirmation restores it. Gmail pages through message metadata on the first sync, then uses mailbox history to refresh changed messages. Both connectors resume interrupted pages using an account-scoped checkpoint. Configure the Google OAuth application with the redirect
 `https://api.callvox.in/v1/connectors/google/callback`. The two connectors
 request their scopes separately. Google may require consent screen approval
 for the account and scope.
@@ -45,7 +43,7 @@ by Core. Vox reads assigned work only and stores its identifier, type, and
 timestamps. The connector does not create or update work. Replace the token
 in Desktop when it expires.
 
-## GitHub, Steam, YouTube, and Strava
+## GitHub, Steam, and YouTube
 
 - GitHub accepts classic tokens with repository access and fine-grained tokens
   with Contents and Pull requests read permissions. Private organization
@@ -65,7 +63,6 @@ in Desktop when it expires.
   and playtime for sync.
 - YouTube imports Google Takeout's `watch-history.json`. Choose JSON for
   history when requesting the export.
-- Strava imports the `activities.csv` from the user's Strava account archive.
 
 Core only emits canvas activity after a record changes and the database
 transaction commits. Re-importing unchanged records does not emit a write event.

@@ -5,7 +5,7 @@ use sea_orm::ConnectionTrait;
 use serde::Serialize;
 use uuid::Uuid;
 use vox_connections::providers::{
-    Account, LinkedAccount, ProviderError, SyncReport, Tokens, github, steam, strava, youtube,
+    Account, LinkedAccount, ProviderError, SyncReport, Tokens, github, steam, youtube,
 };
 
 use super::{ConnectedAccount, ConnectionError, ConnectionService, Provider, Result};
@@ -170,7 +170,6 @@ impl ConnectionService {
     ) -> Result<()> {
         let source = match provider {
             Provider::Youtube => "Google Takeout",
-            Provider::Strava => "Strava archive",
             _ => return Err(ConnectionError::NotFound),
         };
         if contents.trim().is_empty() || contents.len() > 24 * 1024 * 1024 {
@@ -208,8 +207,13 @@ impl ConnectionService {
     ) -> Result<SyncReport> {
         let storage = self.storage.open(tenant, instance).await?;
         Ok(match provider {
-            Provider::Youtube => youtube::import(&storage, contents.as_bytes()).await?,
-            Provider::Strava => strava::import(&storage, contents.as_bytes()).await?,
+            Provider::Youtube => {
+                provider
+                    .spec()
+                    .function::<youtube::ImportHistory>()?
+                    .invoke(&storage, contents.as_bytes())
+                    .await?
+            }
             _ => return Err(ConnectionError::Unavailable),
         })
     }
@@ -240,7 +244,8 @@ impl ConnectionService {
                    AND (a.sync_state <> 'running' OR a.sync_deadline <= now())
                    AND (a.last_attempt_at IS NULL OR a.last_attempt_at <= now() -
                        CASE WHEN a.sync_error = 'rate_limited' THEN interval '2 hours'
-                            WHEN a.sync_state = 'failed' THEN interval '15 minutes' ELSE interval '1 day' END)
+                            WHEN a.sync_state = 'failed' OR a.provider = 'spotify' THEN interval '15 minutes'
+                            ELSE interval '1 day' END)
                  ORDER BY a.last_attempt_at NULLS FIRST LIMIT 8", [providers.clone().into()],
             )).await;
             match rows {

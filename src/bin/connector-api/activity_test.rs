@@ -313,131 +313,115 @@ async fn activity_socket_routes_committed_writes_only_to_the_owning_tenant() {
         "time": "2025-01-02T04:30:00Z"
     }])
     .to_string();
-    let csv =
-        "Activity ID,Activity Name,Activity Date,Activity Type\n1,Walk,2025-01-02T04:30:00Z,Walk\n";
-    for (provider, contents, import, read, project) in [
-        (
-            "youtube",
-            takeout.as_str(),
-            "import_youtube_takeout",
-            "get_videos_watched",
-            "format_watch_history",
-        ),
-        (
-            "strava",
-            csv,
-            "import_strava_workouts",
-            "get_recorded_workouts",
-            "format_training_timeline",
-        ),
-    ] {
-        let named_url = |function: &str| {
-            format!("http://{bind}/v1/connector-accounts/{provider}/functions/{function}")
-        };
-        assert_eq!(
-            client
-                .post(named_url(import))
+    let provider = "youtube";
+    let import = "import_youtube_takeout";
+    let read = "get_videos_watched";
+    let project = "format_watch_history";
+    let named_url = |function: &str| {
+        format!("http://{bind}/v1/connector-accounts/{provider}/functions/{function}")
+    };
+    assert_eq!(
+        client
+            .post(named_url(import))
+            .bearer_auth("writer")
+            .json(&json!({"contents": takeout}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let frame = timeout(Duration::from_secs(5), async {
+        loop {
+            let frame = owner.next().await.unwrap().unwrap();
+            let message: serde_json::Value =
+                serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            if message["type"] == "canvas_activity" {
+                break message;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(frame["from"], provider);
+    assert_eq!(frame["to"], "database");
+    assert_eq!(frame["count"], 1);
+    let account_route = format!("http://{bind}/v1/connector-accounts");
+    let instance = timeout(Duration::from_secs(5), async {
+        loop {
+            let data: serde_json::Value = client
+                .get(&account_route)
                 .bearer_auth("writer")
-                .json(&json!({"contents": contents}))
                 .send()
                 .await
                 .unwrap()
-                .status(),
-            StatusCode::OK
-        );
-        let frame = timeout(Duration::from_secs(5), async {
-            loop {
-                let frame = owner.next().await.unwrap().unwrap();
-                let message: serde_json::Value =
-                    serde_json::from_str(frame.to_text().unwrap()).unwrap();
-                if message["type"] == "canvas_activity" {
-                    break message;
-                }
+                .json()
+                .await
+                .unwrap();
+            let account = data["accounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["provider"] == provider)
+                .unwrap();
+            if account["sync_state"] == "succeeded" {
+                assert_eq!(account["sync_counts"]["changed"], 1);
+                break account["instance_id"].clone();
             }
-        })
-        .await
-        .unwrap();
-        assert_eq!(frame["from"], provider);
-        assert_eq!(frame["to"], "database");
-        assert_eq!(frame["count"], 1);
-        let account_route = format!("http://{bind}/v1/connector-accounts");
-        let instance = timeout(Duration::from_secs(5), async {
-            loop {
-                let data: serde_json::Value = client
-                    .get(&account_route)
-                    .bearer_auth("writer")
-                    .send()
-                    .await
-                    .unwrap()
-                    .json()
-                    .await
-                    .unwrap();
-                let account = data["accounts"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|a| a["provider"] == provider)
-                    .unwrap();
-                if account["sync_state"] == "succeeded" {
-                    assert_eq!(account["sync_counts"]["changed"], 1);
-                    break account["instance_id"].clone();
-                }
-                assert_ne!(account["sync_state"], "failed");
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap();
+            assert_ne!(account["sync_state"], "failed");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
 
-        let request = |token: &str, function: &str| {
-            client
-                .post(named_url(function))
-                .bearer_auth(token)
-                .json(&json!({"instance_id":instance}))
-        };
-        assert_eq!(
-            request("observer", read).send().await.unwrap().status(),
-            StatusCode::NOT_FOUND
-        );
-        let page: serde_json::Value = request("writer", read)
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(page["records"].as_array().unwrap().len(), 1);
-        assert!(page["records"][0]["data"]["title"].is_string());
-        let projection: serde_json::Value = request("writer", project)
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(projection["schema"], vox_connections::ACTIVITY_SCHEMA);
-        assert_eq!(projection["records"][0].as_object().unwrap().len(), 2);
-        let trace = timeout(Duration::from_secs(2), async {
-            loop {
-                let frame = owner.next().await.unwrap().unwrap();
-                let value: serde_json::Value =
-                    serde_json::from_str(frame.to_text().unwrap()).unwrap();
-                if value["type"] == "agent_trace" && value["capability"] == project {
-                    break value;
-                }
-            }
-        })
+    let request = |token: &str, function: &str| {
+        client
+            .post(named_url(function))
+            .bearer_auth(token)
+            .json(&json!({"instance_id":instance}))
+    };
+    assert_eq!(
+        request("observer", read).send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    let page: serde_json::Value = request("writer", read)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
         .await
         .unwrap();
-        assert_eq!(
-            trace,
-            json!({"type":"agent_trace", "phase":"invoke", "module":provider, "capability":project, "from_agent":false})
-        );
-    }
+    assert_eq!(page["records"].as_array().unwrap().len(), 1);
+    assert!(page["records"][0]["data"]["title"].is_string());
+    let projection: serde_json::Value = request("writer", project)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(projection["schema"], vox_connections::ACTIVITY_SCHEMA);
+    assert_eq!(projection["records"][0].as_object().unwrap().len(), 2);
+    let trace = timeout(Duration::from_secs(2), async {
+        loop {
+            let frame = owner.next().await.unwrap().unwrap();
+            let value: serde_json::Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            if value["type"] == "agent_trace" && value["capability"] == project {
+                break value;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        trace,
+        json!({"type":"agent_trace", "phase":"invoke", "module":provider, "capability":project, "from_agent":false})
+    );
     // Final status frames may follow the record event and never count as edge pulses.
     assert!(
         timeout(Duration::from_millis(400), async {

@@ -1,11 +1,17 @@
+mod contract;
 mod credentials;
 mod daily;
+mod dispatch;
 mod functions;
 mod oauth_link;
+mod page_checkpoint;
+mod spotify_history;
+mod sync;
 mod sync_status;
 
-pub use functions::{ConnectorContract, ConnectorFunction, FunctionOperation, ModelAccess};
+pub use contract::ConnectorContract;
 pub use sync_status::AccountStatus;
+pub use vox_connections::{ConnectorFunction, FunctionOperation, ModelAccess};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use sea_orm::{ConnectionTrait, QueryResult, TransactionTrait};
@@ -14,8 +20,8 @@ use uuid::Uuid;
 use vox_connections::{
     StorageError,
     providers::{
-        LinkedAccount, ProviderError, SyncReport, Tokens, devrev, github, google, playstation,
-        spotify, steam, strava, youtube,
+        LinkedAccount, ProviderError, Tokens, devrev, github, google, playstation, spotify, steam,
+        youtube,
     },
 };
 
@@ -55,10 +61,13 @@ pub enum Provider {
     Github,
     Steam,
     Youtube,
-    Strava,
 }
 
 impl Provider {
+    pub(crate) fn spec(self) -> &'static vox_connections::ModuleSpec {
+        crate::modules::spec(self.module()).expect("registered provider must have a module spec")
+    }
+
     pub fn module(self) -> &'static str {
         match self {
             Self::Spotify => spotify::MODULE,
@@ -69,11 +78,10 @@ impl Provider {
             Self::Github => github::MODULE,
             Self::Steam => steam::MODULE,
             Self::Youtube => youtube::MODULE,
-            Self::Strava => strava::MODULE,
         }
     }
 
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 8] = [
         Self::Spotify,
         Self::PlayStation,
         Self::GoogleCalendar,
@@ -82,7 +90,6 @@ impl Provider {
         Self::Github,
         Self::Steam,
         Self::Youtube,
-        Self::Strava,
     ];
 
     pub(crate) fn module_spec(self) -> vox_connections::ModuleSpec {
@@ -95,7 +102,6 @@ impl Provider {
             Self::Github => github::module_spec(),
             Self::Steam => steam::module_spec(),
             Self::Youtube => youtube::module_spec(),
-            Self::Strava => strava::module_spec(),
         }
     }
 
@@ -122,7 +128,6 @@ impl Provider {
             github::MODULE => Self::Github,
             steam::MODULE => Self::Steam,
             youtube::MODULE => Self::Youtube,
-            strava::MODULE => Self::Strava,
             _ => return None,
         })
     }
@@ -304,59 +309,6 @@ impl ConnectionService {
         Ok(())
     }
 
-    pub async fn sync(&self, tenant: Uuid, instance: Uuid) -> Result<SyncReport> {
-        let (account, credentials) = self.credentials(tenant, instance, false).await?;
-        let storage = self.storage.open(tenant, instance).await?;
-        let report = match account.provider {
-            Provider::Spotify => {
-                self.spotify()?
-                    .sync(&storage, &account.account_id, &credentials.access_token)
-                    .await?
-            }
-            Provider::PlayStation => {
-                self.playstation()?
-                    .sync(&storage, &account.account_id, &credentials.access_token)
-                    .await?
-            }
-            Provider::GoogleCalendar | Provider::Gmail => {
-                self.google(account.provider)?
-                    .0
-                    .sync(
-                        account.provider.google_kind()?,
-                        &storage,
-                        &account.account_id,
-                        &credentials.access_token,
-                    )
-                    .await?
-            }
-            Provider::DevRev => {
-                self.devrev()?
-                    .sync(&storage, &account.account_id, &credentials.access_token)
-                    .await?
-            }
-            Provider::Github => {
-                let (selected, since, mut heads) = self.github_selection(tenant, instance).await?;
-                let report = self
-                    .github()?
-                    .sync(
-                        &storage,
-                        &account.account_id,
-                        &credentials.access_token,
-                        &selected,
-                        since,
-                        &mut heads,
-                    )
-                    .await?;
-                self.save_github_heads(tenant, instance, selected, heads)
-                    .await?;
-                report
-            }
-            Provider::Steam => self.steam()?.0.sync(&storage, &account.account_id).await?,
-            Provider::Youtube | Provider::Strava => return Err(ProviderError::Authorization.into()),
-        };
-        Ok(report)
-    }
-
     fn spotify(&self) -> Result<&spotify::Client> {
         self.spotify.as_ref().ok_or(ConnectionError::Unavailable)
     }
@@ -416,7 +368,11 @@ impl ConnectionService {
             "INSERT INTO vox_connectors.accounts AS current_account (instance_id, tenant_id, provider, account_id, display_name, credentials)
              VALUES ($1, $2, $3, $4, $5, $6)
              ON CONFLICT (tenant_id, provider, account_id) DO UPDATE
-             SET instance_id = EXCLUDED.instance_id, display_name = EXCLUDED.display_name, credentials = EXCLUDED.credentials,
+             SET page_checkpoint = CASE WHEN current_account.instance_id = EXCLUDED.instance_id
+                     THEN current_account.page_checkpoint END,
+                 spotify_history_checkpoint = CASE WHEN current_account.instance_id = EXCLUDED.instance_id
+                     THEN current_account.spotify_history_checkpoint END,
+                 instance_id = EXCLUDED.instance_id, display_name = EXCLUDED.display_name, credentials = EXCLUDED.credentials,
                  sync_state = CASE WHEN current_account.sync_error = 'reconnect_required'
                      THEN CASE WHEN current_account.last_synced_at IS NULL THEN 'never' ELSE 'succeeded' END
                      ELSE current_account.sync_state END,
