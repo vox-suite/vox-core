@@ -1,0 +1,69 @@
+use sea_orm::ConnectionTrait;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use super::{ConnectionService, Result, agent_identity::AgentIdentity};
+
+#[derive(Serialize)]
+pub struct VoiceTicket {
+    pub session_id: Uuid,
+    pub ticket: Uuid,
+    pub media_path: &'static str,
+}
+
+#[derive(Serialize)]
+pub struct DesktopVoiceSession {
+    pub session_id: Uuid,
+    pub identity: AgentIdentity,
+}
+
+fn ticket_hash(ticket: Uuid) -> String {
+    hex::encode(Sha256::digest(ticket.as_bytes()))
+}
+
+impl ConnectionService {
+    pub async fn issue_desktop_voice(&self, tenant: Uuid) -> Result<VoiceTicket> {
+        let session_id = Uuid::new_v4();
+        let ticket = Uuid::new_v4();
+        self.storage.admin.execute(crate::stmt(
+            "INSERT INTO vox_connectors.desktop_voice_tickets VALUES ($1, $2, $3, now() + interval '1 minute')
+             ON CONFLICT (tenant_id) DO UPDATE SET session_id = EXCLUDED.session_id,
+                 ticket_hash = EXCLUDED.ticket_hash, expires_at = EXCLUDED.expires_at",
+            [tenant.into(), session_id.into(), ticket_hash(ticket).into()],
+        )).await.map_err(crate::backend)?;
+        Ok(VoiceTicket {
+            session_id,
+            ticket,
+            media_path: "/twilio/media?transport=desktop",
+        })
+    }
+
+    pub async fn redeem_desktop_voice(&self, ticket: Uuid) -> Result<Option<DesktopVoiceSession>> {
+        let row = self.storage.admin.query_one(crate::stmt(
+            "WITH claimed AS (
+                DELETE FROM vox_connectors.desktop_voice_tickets
+                WHERE ticket_hash = $1 AND expires_at > now() RETURNING session_id, tenant_id
+             ), started AS (
+                INSERT INTO public.voice_sessions (id, channel, status, started_at)
+                SELECT session_id, 'desktop', 'active', now() FROM claimed RETURNING id
+             )
+             SELECT claimed.session_id, identity.identity FROM claimed JOIN started ON started.id = claimed.session_id
+             LEFT JOIN vox_connectors.agent_identities identity ON identity.tenant_id = claimed.tenant_id",
+            [ticket_hash(ticket).into()],
+        )).await.map_err(crate::backend)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let profile: Option<serde_json::Value> = crate::column(&row, "identity")?;
+        let identity = profile
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|_| vox_connections::StorageError::Backend)?
+            .unwrap_or_default();
+        Ok(Some(DesktopVoiceSession {
+            session_id: crate::column(&row, "session_id")?,
+            identity,
+        }))
+    }
+}

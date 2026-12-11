@@ -315,6 +315,32 @@ fn require_bridge(headers: &axum::http::HeaderMap) -> Result<(), ApiError> {
     Ok(())
 }
 
+async fn issue_desktop_voice(
+    State(state): State<AppState>,
+    Tenant(tenant): Tenant,
+) -> Result<Json<vox_core::connections::desktop_voice::VoiceTicket>, ApiError> {
+    Ok(Json(state.service.issue_desktop_voice(tenant).await?))
+}
+
+#[derive(Deserialize)]
+struct DesktopTicket {
+    ticket: Uuid,
+}
+
+async fn redeem_desktop_voice(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(input): Json<DesktopTicket>,
+) -> Result<Json<vox_core::connections::desktop_voice::DesktopVoiceSession>, ApiError> {
+    require_bridge(&headers)?;
+    state
+        .service
+        .redeem_desktop_voice(input.ticket)
+        .await?
+        .map(Json)
+        .ok_or(ApiError(StatusCode::UNAUTHORIZED, "invalid_voice_ticket"))
+}
+
 async fn voice_reply(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
@@ -600,6 +626,8 @@ fn app(state: AppState) -> Router {
             "/v1/connector-accounts/agent/phone",
             get(phone_setup::status).post(phone_setup::update),
         )
+        .route("/v1/me/desktop-voice/sessions", post(issue_desktop_voice))
+        .route("/internal/voice/desktop", post(redeem_desktop_voice))
         .route("/internal/voice/identity", post(phone_identity))
         .route(
             "/v1/connector-accounts/agent/identity",

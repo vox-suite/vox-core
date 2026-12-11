@@ -41,6 +41,18 @@ def verify(core, bridge, test_fixtures):
         request(accounts_api, 401, headers={"Authorization": "Bearer anonymous"})
         user = {"Authorization": "Bearer fixture-user"}
         other_user = {"Authorization": "Bearer other-fixture-user"}
+        desktop = f"{core}/v1/me/desktop-voice/sessions"
+        redeem = f"{core}/internal/voice/desktop"
+        request(desktop, 401, method="POST")
+        issued = json.loads(request(desktop, headers=user, method="POST"))
+        assert issued["media_path"] == "/twilio/media?transport=desktop"
+        claim = json.dumps({"ticket": issued["ticket"]}).encode()
+        request(redeem, 401, headers={"Content-Type": "application/json"}, data=claim)
+        service = {"Authorization": f"Bearer {os.environ['VOX_VOICE_SERVICE_TOKEN']}", "Content-Type": "application/json"}
+        connected = json.loads(request(redeem, headers=service, data=claim))
+        assert connected["session_id"] == issued["session_id"]
+        assert connected["identity"]["name"] == "Vox"
+        request(redeem, 401, headers=service, data=claim)
         accounts = json.loads(request(accounts_api, headers=user))
         assert accounts == {
             "accounts": [],

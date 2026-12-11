@@ -2,6 +2,7 @@ pub mod agent_identity;
 mod contract;
 mod credentials;
 mod daily;
+pub mod desktop_voice;
 mod dispatch;
 mod functions;
 mod oauth_link;

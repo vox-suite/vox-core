@@ -76,7 +76,7 @@ if ! compose up -d --pull never --wait --wait-timeout 150; then
   compose logs --tail=35
   exit 1
 fi
-TWILIO_AUTH_TOKEN=local-twilio-token python3 "$bundle/smoke.py" --test-fixtures \
+TWILIO_AUTH_TOKEN=local-twilio-token VOX_VOICE_SERVICE_TOKEN=local-voice-fixture python3 "$bundle/smoke.py" --test-fixtures \
   --core "http://$(compose port core 8787)" --bridge "http://$(compose port bridge 8080)"
 # Running the migrator twice also verifies its deployment retry behavior.
 compose run --rm migrate
