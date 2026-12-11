@@ -53,7 +53,7 @@ pub struct VoiceExchange {
     pub assistant: String,
 }
 
-const VOICE_PERSONALITY: &str = "You are speaking on the phone. Lead with the answer in one or two short spoken sentences. Use contractions and everyday words. Ask one focused question when clarification would help. Skip markdown and stage directions. You can only have a conversation. You have no account data or ability to take actions.";
+const VOICE_PERSONALITY: &str = "You are speaking on the phone. The caller already knows who they are speaking with. Give your name only if asked. Lead with the answer in one or two short spoken sentences. Use contractions and everyday words. Ask one focused question when clarification would help. Skip markdown and stage directions. You can only have a conversation. You have no account data or ability to take actions.";
 
 pub struct Agent {
     client: reqwest::Client,
