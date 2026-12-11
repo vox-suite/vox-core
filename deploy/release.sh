@@ -35,6 +35,8 @@ if compose "$bundle" up -d --wait --wait-timeout 150 &&
   ln -sfn "$bundle" "$root/current"
 else
   compose "$bundle" ps --all
+  compose "$bundle" logs --no-color --no-log-prefix --tail=20 core |
+    grep -E '^(Error: (Backend|Denied|SchemaConflict)$|Storage connection unavailable during startup|Connector API listening on )' || true
   if [[ "$policy_upgrade" == true ]]; then
     compose "$bundle" stop core
     echo "Core remains stopped. Restore a release compatible with the module permissions and delivery schema." >&2

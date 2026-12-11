@@ -561,6 +561,19 @@ fn required(name: &str) -> Result<String, String> {
         .ok_or_else(|| format!("{name} is required"))
 }
 
+async fn connect_storage(admin: &str, runtime: &str) -> vox_connections::Result<StorageHost> {
+    for delay in [1, 2, 4, 8] {
+        match StorageHost::connect(admin, runtime).await {
+            Err(vox_connections::StorageError::Backend) => {
+                eprintln!("Storage connection unavailable during startup; retrying in {delay}s");
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+            }
+            result => return result,
+        }
+    }
+    StorageHost::connect(admin, runtime).await
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let admin = required("VOX_STORAGE_ADMIN_URL")?;
@@ -643,7 +656,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
-    let storage = StorageHost::connect(&admin, &runtime).await?;
+    let storage = connect_storage(&admin, &runtime).await?;
     vox_core::timeline::Timeline::initialize(&storage).await?;
     storage.provision(&github::manifest()).await?;
     storage.provision(&devrev::manifest()).await?;
