@@ -39,6 +39,9 @@ pub(super) async fn update(
             {
                 return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_number"));
             }
+            if state.service.phone_link_conflicts(user.id, &number).await? {
+                return Err(ApiError(StatusCode::CONFLICT, "number_in_use"));
+            }
             state
                 .auth_client
                 .put(state.auth_user_url.clone())
@@ -52,6 +55,9 @@ pub(super) async fn update(
                 .new_phone
                 .filter(|p| !p.is_empty())
                 .ok_or(ApiError(StatusCode::CONFLICT, "no_pending_phone"))?;
+            if state.service.phone_link_conflicts(user.id, &phone).await? {
+                return Err(ApiError(StatusCode::CONFLICT, "number_in_use"));
+            }
             let url = state
                 .auth_user_url
                 .join("verify")

@@ -85,16 +85,16 @@ impl ConnectionService {
     }
 
     /// The phone number selects presentation only; it never establishes an authenticated tenant.
-    pub async fn caller_identity(&self, number: &str) -> Result<AgentIdentity> {
+    pub async fn caller_identity(&self, number: &str) -> Result<Option<AgentIdentity>> {
         let Some(digits) = number.strip_prefix('+') else {
-            return Ok(AgentIdentity::default());
+            return Ok(None);
         };
         if digits.is_empty()
             || digits.len() > 15
             || digits.starts_with('0')
             || !digits.bytes().all(|c| c.is_ascii_digit())
         {
-            return Ok(AgentIdentity::default());
+            return Ok(None);
         }
         let rows = self
             .storage
@@ -110,13 +110,32 @@ impl ConnectionService {
             .await
             .map_err(crate::backend)?;
         let [row] = rows.as_slice() else {
-            return Ok(AgentIdentity::default());
+            return Ok(None);
         };
         let value: Option<serde_json::Value> = crate::column(row, "identity")?;
         match value {
-            Some(value) => serde_json::from_value(value).map_err(|_| StorageError::Backend.into()),
-            None => Ok(AgentIdentity::default()),
+            Some(value) => serde_json::from_value(value)
+                .map(Some)
+                .map_err(|_| StorageError::Backend.into()),
+            None => Ok(Some(AgentIdentity::default())),
         }
+    }
+
+    pub async fn phone_link_conflicts(&self, user: Uuid, number: &str) -> Result<bool> {
+        let digits = number.trim_start_matches('+');
+        let row = self
+            .storage
+            .admin
+            .query_one(crate::stmt(
+                "SELECT EXISTS(SELECT 1 FROM auth.users
+                WHERE id <> $1 AND deleted_at IS NULL
+                AND (phone IN ($2, $3) OR phone_change IN ($2, $3))) AS conflict",
+                [user.into(), digits.into(), format!("+{digits}").into()],
+            ))
+            .await
+            .map_err(crate::backend)?;
+        let row = row.ok_or(StorageError::Backend)?;
+        Ok(crate::column(&row, "conflict")?)
     }
 
     pub async fn save_agent_identity(&self, tenant: Uuid, identity: &AgentIdentity) -> Result<()> {

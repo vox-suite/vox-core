@@ -5,7 +5,6 @@ import hmac
 import json
 import os
 import uuid
-import xml.etree.ElementTree as xml
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlparse
@@ -44,6 +43,7 @@ def verify(core, bridge, test_fixtures):
         desktop = f"{core}/v1/me/desktop-voice/sessions"
         redeem = f"{core}/internal/voice/desktop"
         request(desktop, 401, method="POST")
+        request(desktop, 403, headers=other_user, method="POST")
         issued = json.loads(request(desktop, headers=user, method="POST"))
         assert issued["media_path"] == "/twilio/media?transport=desktop"
         claim = json.dumps({"ticket": issued["ticket"]}).encode()
@@ -118,15 +118,7 @@ def verify(core, bridge, test_fixtures):
         signed += "".join(key + value for key, value in sorted(fields.items()))
         signature = hmac.new(os.environ["TWILIO_AUTH_TOKEN"].encode(), signed.encode(), hashlib.sha1)
         headers["X-Twilio-Signature"] = base64.b64encode(signature.digest()).decode()
-        sessions = []
-        for _ in range(2):
-            body = xml.fromstring(request(webhook, data=form, headers=headers))
-            stream = body.find("Connect/Stream")
-            assert stream is not None and stream.get("url") == "wss://voice.example.test/twilio/media"
-            session = stream.find("Parameter")
-            assert session is not None and session.get("name") == "session_id"
-            sessions.append(uuid.UUID(session.get("value")))
-        assert sessions[0] == sessions[1]
+        request(webhook, 403, data=form, headers=headers)
 
     print("Core authorization and Bridge webhook smoke checks passed.")
 
@@ -147,6 +139,8 @@ class AuthFixture(BaseHTTPRequestHandler):
                 if auth == "Bearer other-fixture-user"
                 else "74b24a45-826f-4aee-99dc-af1180835363",
                 "is_anonymous": auth == "Bearer anonymous",
+                "phone": "15555550110" if auth == "Bearer fixture-user" else None,
+                "phone_confirmed_at": "2026-11-01T00:00:00Z" if auth == "Bearer fixture-user" else None,
             }).encode())
 
 

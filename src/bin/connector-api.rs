@@ -298,7 +298,12 @@ async fn phone_identity(
     Json(caller): Json<Caller>,
 ) -> Result<Json<AgentIdentity>, ApiError> {
     require_bridge(&headers)?;
-    Ok(Json(state.service.caller_identity(&caller.number).await?))
+    state
+        .service
+        .caller_identity(&caller.number)
+        .await?
+        .map(Json)
+        .ok_or(ApiError(StatusCode::FORBIDDEN, "verified_phone_required"))
 }
 
 fn require_bridge(headers: &axum::http::HeaderMap) -> Result<(), ApiError> {
@@ -317,9 +322,12 @@ fn require_bridge(headers: &axum::http::HeaderMap) -> Result<(), ApiError> {
 
 async fn issue_desktop_voice(
     State(state): State<AppState>,
-    Tenant(tenant): Tenant,
+    user: SupabaseUser,
 ) -> Result<Json<vox_core::connections::desktop_voice::VoiceTicket>, ApiError> {
-    Ok(Json(state.service.issue_desktop_voice(tenant).await?))
+    if user.phone_confirmed_at.is_none() || user.phone.as_deref().is_none_or(str::is_empty) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "verified_phone_required"));
+    }
+    Ok(Json(state.service.issue_desktop_voice(user.id).await?))
 }
 
 #[derive(Deserialize)]
