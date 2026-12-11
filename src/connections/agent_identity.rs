@@ -27,6 +27,7 @@ pub enum Voice {
     AaiKyla,
     AaiPeter,
     AaiCarrie,
+    AaiBuford,
     AaiTitus,
 }
 
@@ -55,7 +56,7 @@ impl AgentIdentity {
         let style = match self.persona {
             Persona::CalmColleague => "Sound like a calm, curious colleague.",
             Persona::MatureMan => {
-                "Use the measured cadence and understated warmth of a mature man."
+                "Speak like a calm, clever older man. Be dependable and quietly warm. Offer practical support, with understated wit when it fits."
             }
             Persona::CleverChild => {
                 "Use the curiosity, playful wit, and simple language of a clever child."
