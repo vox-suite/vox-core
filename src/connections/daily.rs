@@ -68,7 +68,7 @@ impl ConnectionService {
         if account.provider != Provider::Github {
             return Err(ConnectionError::NotFound);
         }
-        let (selected, _, _) = self.github_selection(tenant, instance).await?;
+        let (selected, _) = self.github_selection(tenant, instance).await?;
         let repositories = self
             .github()?
             .repositories(&credentials.access_token)
@@ -107,9 +107,7 @@ impl ConnectionService {
              SET github_repositories = $3,
                  page_checkpoint = CASE WHEN a.github_repositories = $3 THEN a.page_checkpoint END,
                  github_synced_through = CASE WHEN a.github_repositories = $3
-                     THEN a.github_synced_through ELSE NULL END,
-                 github_branch_heads = CASE WHEN a.github_repositories = $3
-                     THEN a.github_branch_heads ELSE '{}'::jsonb END
+                     THEN a.github_synced_through ELSE NULL END
              FROM vox_storage.bindings b
              WHERE a.tenant_id = $1 AND a.instance_id = $2 AND a.provider = 'github'
                AND b.tenant_id = a.tenant_id AND b.instance_id = a.instance_id AND b.active
@@ -136,14 +134,13 @@ impl ConnectionService {
         &self,
         tenant: Uuid,
         instance: Uuid,
-    ) -> Result<(Vec<String>, Option<DateTime<Utc>>, github::BranchHeads)> {
+    ) -> Result<(Vec<String>, Option<DateTime<Utc>>)> {
         let row = self
             .storage
             .admin
             .query_one(stmt(
                 "SELECT github_repositories,
-                 CASE WHEN github_metadata_version = 2 THEN github_synced_through END AS github_synced_through,
-                 CASE WHEN github_metadata_version = 2 THEN github_branch_heads ELSE '{}'::jsonb END AS github_branch_heads
+                 CASE WHEN github_metadata_version = 2 THEN github_synced_through END AS github_synced_through
              FROM vox_connectors.accounts a
              JOIN vox_storage.bindings b USING (tenant_id, instance_id)
              WHERE a.tenant_id = $1 AND a.instance_id = $2 AND a.provider = 'github' AND b.active",
@@ -155,8 +152,6 @@ impl ConnectionService {
         Ok((
             column(&row, "github_repositories")?,
             column(&row, "github_synced_through")?,
-            serde_json::from_value(column(&row, "github_branch_heads")?)
-                .map_err(|_| vox_connections::StorageError::Backend)?,
         ))
     }
 
@@ -166,21 +161,18 @@ impl ConnectionService {
         selected: Vec<String>,
         progress: github::RepositorySync,
     ) -> Result<vox_connections::providers::SyncReport> {
-        let heads = serde_json::to_value(progress.heads)
-            .map_err(|_| vox_connections::StorageError::Backend)?;
         let updated = self.storage.admin.execute(stmt(
             "UPDATE vox_connectors.accounts a
-             SET github_branch_heads = $4, github_metadata_version = 2,
-                 github_synced_through = $5::timestamptz - interval '2 minutes', page_checkpoint = NULL
+             SET github_metadata_version = 2,
+                 github_synced_through = $4::timestamptz - interval '2 minutes', page_checkpoint = NULL
              FROM vox_storage.bindings b
              WHERE a.tenant_id = $1 AND a.instance_id = $2 AND a.provider = 'github'
-               AND a.github_repositories = $3 AND a.sync_run_id IS NOT DISTINCT FROM $6::uuid
+               AND a.github_repositories = $3 AND a.sync_run_id IS NOT DISTINCT FROM $5::uuid
                AND (b.tenant_id, b.instance_id) = (a.tenant_id, a.instance_id) AND b.active",
             [
                 pages.tenant.into(),
                 pages.account.instance_id.into(),
                 selected.into(),
-                heads.into(),
                 progress.started_at.into(),
                 pages.run.into(),
             ],

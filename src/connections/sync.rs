@@ -81,7 +81,7 @@ impl ConnectionService {
         token: &str,
     ) -> Result<SyncReport> {
         let account = pages.account;
-        let (selected, since, heads) = self
+        let (selected, since) = self
             .github_selection(pages.tenant, account.instance_id)
             .await?;
         let progress = account
@@ -96,7 +96,6 @@ impl ConnectionService {
                 github::RepositorySelection {
                     repositories: &selected,
                     since,
-                    branch_heads: &heads,
                 },
                 pages,
             )
