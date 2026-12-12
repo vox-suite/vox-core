@@ -1,4 +1,7 @@
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use axum::{
     extract::{
@@ -70,6 +73,7 @@ async fn stream(
     let mut pending = HashMap::new();
     let mut pending_events = Vec::new();
     let mut status_changed = false;
+    let mut pending_runs = HashSet::new();
 
     loop {
         tokio::select! {
@@ -93,6 +97,7 @@ async fn stream(
                         }).or_insert(event.activity);
                     }
                     Activity::ConnectorStatus => status_changed = true,
+                    Activity::ConnectorRunProgress { module } => { pending_runs.insert(*module); }
                     Activity::ConnectorEvent { module, capability, listener } => {
                         let key = (*module, *capability, *listener);
                         if !pending_events.contains(&key) {
@@ -105,11 +110,12 @@ async fn stream(
                     }
                 }
             }
-            _ = batch.tick(), if status_changed || !pending.is_empty() || !pending_events.is_empty() => {
+            _ = batch.tick(), if status_changed || !pending.is_empty() || !pending_events.is_empty() || !pending_runs.is_empty() => {
                 for activity in pending.drain().map(|(_, activity)| activity)
                     .chain(pending_events.drain(..).map(|(module, capability, listener)| {
                         Activity::ConnectorEvent { module, capability, listener }
                     }))
+                    .chain(pending_runs.drain().map(|module| Activity::ConnectorRunProgress { module }))
                     .chain(status_changed.then_some(Activity::ConnectorStatus)) {
                     let Ok(json) = serde_json::to_string(&activity) else { return; };
                     if !send(&mut socket, Message::Text(json.into())).await { return; }

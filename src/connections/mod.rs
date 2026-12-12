@@ -10,6 +10,7 @@ mod oauth_link;
 mod page_checkpoint;
 mod spotify_history;
 mod sync;
+mod sync_history;
 mod sync_status;
 
 pub use contract::ConnectorContract;
@@ -41,6 +42,8 @@ pub enum ConnectionError {
     NotFound,
     #[error("a sync is already running for this account")]
     SyncRunning,
+    #[error("sync paused with a saved checkpoint")]
+    SyncPaused,
     #[error("connector credentials could not be encrypted or decrypted")]
     Credentials,
     #[error(transparent)]

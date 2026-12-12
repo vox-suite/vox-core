@@ -178,6 +178,16 @@ async fn accounts(
     })))
 }
 
+async fn connector_runs(
+    State(state): State<AppState>,
+    Tenant(tenant): Tenant,
+    Path(provider): Path<Provider>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    Ok(Json(
+        json!({ "runs": state.service.sync_runs(tenant, provider).await? }),
+    ))
+}
+
 async fn topology(
     State(state): State<AppState>,
     Tenant(tenant): Tenant,
@@ -791,6 +801,10 @@ fn app(state: AppState) -> Router {
         .route("/v1/connector-accounts", get(accounts))
         .route("/v1/connector-accounts/topology", get(topology))
         .route("/v1/connector-accounts/snapshot", get(connections_snapshot))
+        .route(
+            "/v1/connector-accounts/{provider}/runs",
+            get(connector_runs),
+        )
         .route(
             "/v1/connector-accounts/{provider}/contract",
             post(save_connector_contract),

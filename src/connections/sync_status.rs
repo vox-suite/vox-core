@@ -134,7 +134,7 @@ impl ConnectionService {
 
     /// Reserve the account's sync slot before returning, so concurrent requests see the same run.
     pub async fn start_sync(self: &Arc<Self>, tenant: Uuid, instance: Uuid) -> Result<()> {
-        self.start_job(tenant, instance, None).await
+        self.start_job(tenant, instance, None, "manual").await
     }
 
     pub(super) async fn start_job(
@@ -142,6 +142,7 @@ impl ConnectionService {
         tenant: Uuid,
         instance: Uuid,
         import: Option<(super::Provider, String)>,
+        origin: &str,
     ) -> Result<()> {
         let run = Uuid::new_v4();
         let row = self
@@ -159,14 +160,22 @@ impl ConnectionService {
                UPDATE vox_connectors.accounts SET sync_run_id = $3,
                  sync_deadline = now() + interval '8 minutes', sync_state = 'running',
                  last_attempt_at = now(), sync_error = NULL
-               WHERE instance_id IN (SELECT instance_id FROM active_account WHERE permitted)
+               WHERE tenant_id = $1 AND instance_id IN (SELECT instance_id FROM active_account WHERE permitted)
                  AND (sync_state <> 'running' OR sync_deadline <= now())
-               RETURNING instance_id
+               RETURNING tenant_id, instance_id, last_attempt_at, sync_deadline
+             ), recorded AS (
+               INSERT INTO vox_connectors.sync_runs (id, tenant_id, instance_id, origin, started_at, deadline)
+               SELECT $3, tenant_id, instance_id, $5, last_attempt_at, sync_deadline FROM claimed
+             ), pruned AS (
+               DELETE FROM vox_connectors.sync_runs
+               WHERE tenant_id = $1 AND instance_id IN (SELECT instance_id FROM claimed)
+                 AND id IN (SELECT id FROM vox_connectors.sync_runs WHERE tenant_id = $1 AND instance_id = $2
+                            ORDER BY started_at DESC, id OFFSET 39)
              )
              SELECT EXISTS(SELECT FROM active_account) AS linked,
                     EXISTS(SELECT FROM active_account WHERE permitted) AS permitted,
                     EXISTS(SELECT FROM claimed) AS claimed",
-                [tenant.into(), instance.into(), run.into(), import.is_some().into()],
+                [tenant.into(), instance.into(), run.into(), import.is_some().into(), origin.to_owned().into()],
             ))
             .await
             .map_err(backend)?
@@ -229,19 +238,39 @@ impl ConnectionService {
             Ok(Err(ConnectionError::Provider(ProviderError::Authorization))) => {
                 (Some("invalid_input"), None)
             }
+            Ok(Err(ConnectionError::Provider(ProviderError::Request))) => {
+                (Some("provider_request_failed"), None)
+            }
+            Ok(Err(ConnectionError::Provider(ProviderError::Response))) => {
+                (Some("provider_invalid_response"), None)
+            }
+            Ok(Err(
+                ConnectionError::Storage(_) | ConnectionError::Provider(ProviderError::Storage(_)),
+            )) => (Some("storage_failed"), None),
+            Ok(Err(ConnectionError::SyncPaused)) => (Some("paused"), None),
             Ok(Err(ConnectionError::Unavailable)) => (Some("provider_unavailable"), None),
             Ok(Err(_)) => (Some("sync_failed"), None),
             Err(_) => (Some("interrupted"), None),
         };
-        let updated = self
+        let row = self
             .storage
             .admin
-            .execute(stmt(
-                "UPDATE vox_connectors.accounts SET sync_run_id = NULL, sync_deadline = NULL,
-                 sync_state = CASE WHEN $4::text IS NULL THEN 'succeeded' ELSE 'failed' END,
-                 sync_error = $4, sync_counts = COALESCE($5::jsonb, sync_counts),
-                 last_synced_at = CASE WHEN $4::text IS NULL THEN now() ELSE last_synced_at END
-             WHERE tenant_id = $1 AND instance_id = $2 AND sync_run_id = $3",
+            .query_one(stmt(
+                "WITH completed AS (
+                    UPDATE vox_connectors.accounts SET sync_run_id = NULL, sync_deadline = NULL,
+                        sync_state = CASE WHEN $4::text IS NULL THEN 'succeeded'
+                                          WHEN $4 = 'paused' THEN 'paused' ELSE 'failed' END,
+                        sync_error = $4, sync_counts = COALESCE($5::jsonb, sync_counts),
+                        last_synced_at = CASE WHEN $4::text IS NULL THEN now() ELSE last_synced_at END
+                    WHERE tenant_id = $1 AND instance_id = $2 AND sync_run_id = $3
+                    RETURNING instance_id
+                 ), recorded AS (
+                    UPDATE vox_connectors.sync_runs SET finished_at = now(), error_code = $4,
+                        counts = COALESCE($5::jsonb, steps->-1->'detail'->'counts')
+                    WHERE tenant_id = $1 AND instance_id IN (SELECT instance_id FROM completed)
+                      AND id = $3
+                 )
+                 SELECT EXISTS(SELECT FROM completed) AS updated",
                 [
                     tenant.into(),
                     instance.into(),
@@ -251,8 +280,9 @@ impl ConnectionService {
                 ],
             ))
             .await
-            .map_err(backend)?;
-        if updated.rows_affected() > 0 {
+            .map_err(backend)?
+            .ok_or(vox_connections::StorageError::Backend)?;
+        if column::<bool>(&row, "updated")? {
             self.storage
                 .activity
                 .publish(tenant, Activity::ConnectorStatus);

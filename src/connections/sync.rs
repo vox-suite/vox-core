@@ -31,6 +31,7 @@ impl ConnectionService {
             tenant,
             account: &account,
             run,
+            activity: Some(&self.storage.activity),
         };
         Ok(match provider {
             Provider::Spotify => {

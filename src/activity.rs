@@ -15,6 +15,9 @@ pub enum Activity {
         count: u32,
     },
     ConnectorStatus,
+    ConnectorRunProgress {
+        module: &'static str,
+    },
     AgentTrace {
         #[serde(flatten)]
         step: AgentTrace,

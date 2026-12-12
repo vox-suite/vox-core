@@ -21,6 +21,7 @@ const DUE_ACCOUNTS: &str = "SELECT a.tenant_id, a.instance_id FROM vox_connector
                    AND (a.sync_state <> 'running' OR a.sync_deadline <= now())
                    AND (a.last_attempt_at IS NULL OR a.last_attempt_at <= now() -
                        CASE WHEN a.sync_error = 'rate_limited' THEN interval '2 hours'
+                            WHEN a.sync_state = 'paused' THEN interval '1 minute'
                             WHEN a.sync_state IN ('failed', 'running') OR a.provider = 'spotify' THEN interval '15 minutes'
                             ELSE interval '1 day' END)
                  ORDER BY a.last_attempt_at NULLS FIRST LIMIT 8";
@@ -161,6 +162,11 @@ impl ConnectionService {
         selected: Vec<String>,
         progress: github::RepositorySync,
     ) -> Result<vox_connections::providers::SyncReport> {
+        if serde_json::to_value(&progress).map_err(|_| vox_connections::StorageError::Backend)?["_yielded"]
+            == true
+        {
+            return Err(ConnectionError::SyncPaused);
+        }
         let updated = self.storage.admin.execute(stmt(
             "UPDATE vox_connectors.accounts a
              SET github_metadata_version = 2,
@@ -215,8 +221,13 @@ impl ConnectionService {
                 None,
             )
             .await?;
-        self.start_job(tenant, account.instance_id, Some((provider, contents)))
-            .await
+        self.start_job(
+            tenant,
+            account.instance_id,
+            Some((provider, contents)),
+            "import",
+        )
+        .await
     }
 
     pub(super) async fn import_records(
@@ -268,7 +279,9 @@ impl ConnectionService {
                         else {
                             continue;
                         };
-                        if let Err(error) = self.start_sync(tenant, instance).await {
+                        if let Err(error) =
+                            self.start_job(tenant, instance, None, "scheduled").await
+                        {
                             tracing::debug!(%error, "Daily connector sync was not queued");
                         }
                     }

@@ -5,13 +5,17 @@ use vox_connections::providers::SyncCheckpoints;
 use vox_connections::{Result, StorageError};
 
 use super::ConnectedAccount;
-use crate::{backend, column, stmt};
+use crate::{
+    activity::{Activity, ActivityBus},
+    backend, column, stmt,
+};
 
 pub(super) struct PageCheckpoint<'a> {
     pub db: &'a DatabaseConnection,
     pub tenant: Uuid,
     pub account: &'a ConnectedAccount,
     pub run: Option<Uuid>,
+    pub activity: Option<&'a ActivityBus>,
 }
 
 #[async_trait::async_trait]
@@ -38,14 +42,25 @@ impl SyncCheckpoints for PageCheckpoint<'_> {
     }
 
     async fn save(&self, expected: Option<&Value>, next: Option<&Value>) -> Result<()> {
-        let result = self
+        let step = super::sync_history::checkpoint_step(next);
+        let notify = step.is_some() && self.run.is_some();
+        let row = self
             .db
-            .execute(stmt(
-                "UPDATE vox_connectors.accounts a SET page_checkpoint = $5
+            .query_one(stmt(
+                "WITH saved AS (
+                    UPDATE vox_connectors.accounts a SET page_checkpoint = $5
              FROM vox_storage.bindings b WHERE a.tenant_id = $1 AND a.instance_id = $2
                AND a.provider = $3 AND (b.tenant_id,b.instance_id) = (a.tenant_id,a.instance_id)
                AND b.active AND a.page_checkpoint IS NOT DISTINCT FROM $4::jsonb
-               AND a.sync_run_id IS NOT DISTINCT FROM $6::uuid",
+               AND a.sync_run_id IS NOT DISTINCT FROM $6::uuid
+               RETURNING a.instance_id
+             ), recorded AS (
+                 UPDATE vox_connectors.sync_runs r
+                 SET steps = (CASE WHEN jsonb_array_length(r.steps) >= 24 THEN r.steps - 0 ELSE r.steps END) || $7::jsonb
+                 WHERE r.tenant_id = $1 AND r.id = $6
+                   AND r.instance_id IN (SELECT instance_id FROM saved) AND $7::jsonb IS NOT NULL
+             )
+             SELECT EXISTS(SELECT FROM saved) AS saved",
                 [
                     self.tenant.into(),
                     self.account.instance_id.into(),
@@ -53,12 +68,22 @@ impl SyncCheckpoints for PageCheckpoint<'_> {
                     expected.cloned().into(),
                     next.cloned().into(),
                     self.run.into(),
+                    step.into(),
                 ],
             ))
             .await
-            .map_err(backend)?;
-        if result.rows_affected() == 0 {
+            .map_err(backend)?
+            .ok_or(StorageError::Backend)?;
+        if !column::<bool>(&row, "saved")? {
             return Err(StorageError::StaleSync);
+        }
+        if notify && let Some(activity) = self.activity {
+            activity.publish(
+                self.tenant,
+                Activity::ConnectorRunProgress {
+                    module: self.account.provider.module(),
+                },
+            );
         }
         Ok(())
     }
@@ -105,6 +130,7 @@ mod tests {
             tenant,
             account: &account,
             run: Some(run),
+            activity: None,
         };
         let page = json!({"next_page": "second"});
         old.save(None, Some(&page)).await.unwrap();
