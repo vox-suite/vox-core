@@ -73,6 +73,7 @@ async fn activity_socket_routes_committed_writes_only_to_the_owning_tenant() {
     let state = AppState {
         service: Arc::new(ConnectionService::new(storage, &[0; 32], None, None).unwrap()),
         agent: None,
+        transcriber: None,
         auth_user_url: auth_url.parse().unwrap(),
         auth_key: "fixture".into(),
         auth_client: reqwest::Client::new(),

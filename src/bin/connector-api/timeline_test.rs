@@ -47,6 +47,7 @@ async fn timeline_projection_depends_on_a_live_owned_export_link() {
             app(AppState {
                 service,
                 agent: None,
+                transcriber: None,
                 auth_client: reqwest::Client::new(),
                 auth_user_url: auth_url.parse().unwrap(),
                 auth_key: "fixture".into(),

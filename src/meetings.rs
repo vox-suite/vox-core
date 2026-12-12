@@ -1,4 +1,5 @@
 //! Meetings data lives in the single Database module. Capture runs on Desktop.
+pub mod transcription;
 use chrono::{DateTime, Utc};
 use sea_orm::{ConnectionTrait, TransactionTrait};
 use serde::{Deserialize, Serialize};
@@ -62,9 +63,10 @@ impl ModuleFunction for ReadTranscript {
     );
 }
 
-static FUNCTIONS: [RegisteredFunction; 2] = [
+static FUNCTIONS: [RegisteredFunction; 3] = [
     RegisteredFunction::new(&ReadSummary),
     RegisteredFunction::new(&ReadTranscript),
+    RegisteredFunction::new(&transcription::TranscribeTrack),
 ];
 
 pub fn spec() -> ModuleSpec {

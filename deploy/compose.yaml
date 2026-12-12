@@ -39,6 +39,7 @@ services:
       VOX_SUPABASE_URL: ${VOX_SUPABASE_URL:?}
       VOX_SUPABASE_ANON_KEY: ${VOX_SUPABASE_ANON_KEY:?}
       VOX_CONNECTOR_KEY: ${VOX_CONNECTOR_KEY:?}
+      ASSEMBLY_AI_API_KEY: ${ASSEMBLY_AI_API_KEY:-}
     env_file: ./core.env
     volumes:
       - ./supabase-ca.crt:/bundle/supabase-ca.crt:ro

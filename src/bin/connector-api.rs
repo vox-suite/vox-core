@@ -31,6 +31,8 @@ mod activity_socket;
 mod activity_test;
 #[path = "connector-api/timeline_api.rs"]
 mod timeline_api;
+#[path = "connector-api/meeting_transcription.rs"]
+mod meeting_transcription;
 #[cfg(test)]
 #[path = "connector-api/timeline_test.rs"]
 mod timeline_test;
@@ -44,6 +46,7 @@ const GOOGLE_CALLBACK: &str = "/v1/connectors/google/callback";
 struct AppState {
     service: Arc<ConnectionService>,
     agent: Option<Arc<Agent>>,
+    transcriber: Option<Arc<vox_core::meetings::transcription::Transcriber>>,
     auth_client: reqwest::Client,
     auth_user_url: url::Url,
     auth_key: Arc<str>,
@@ -841,6 +844,14 @@ fn app(state: AppState) -> Router {
             post(meeting_excerpt),
         )
         .route(
+            "/v1/connector-accounts/meetings/transcriptions",
+            post(meeting_transcription::submit).delete(meeting_transcription::remove),
+        )
+        .route(
+            "/v1/connector-accounts/meetings/transcriptions/status",
+            post(meeting_transcription::poll),
+        )
+        .route(
             "/v1/connector-accounts/meetings/analyze",
             post(analyze_meeting).layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
         )
@@ -1012,8 +1023,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     tokio::spawn(Arc::clone(&service).poll_daily_connectors());
     tokio::spawn(Arc::clone(&service).poll_module_links());
+    let transcriber = env::var("ASSEMBLY_AI_API_KEY").ok().filter(|key| !key.trim().is_empty())
+        .map(|api_key| vox_core::meetings::transcription::Transcriber::new(api_key, &key))
+        .transpose()?.map(Arc::new);
     let state = AppState {
         service,
+        transcriber,
         agent: Agent::from_env()?.map(Arc::new),
         auth_user_url,
         auth_key,

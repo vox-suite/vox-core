@@ -9,7 +9,7 @@ axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 chrono = "0.4"
 hex = "0.4"
-reqwest = { version = "0.13.4", default-features = false, features = ["json", "native-tls"] }
+reqwest = { version = "0.13.4", default-features = false, features = ["json", "native-tls", "stream"] }
 ring = "0.17.14"
 rust_decimal = { version = "1", default-features = false, features = ["std"] }
 sea-orm = { version = "1.1", default-features = false, features = ["macros", "sqlx-postgres", "runtime-tokio-rustls", "with-chrono", "with-json", "with-rust_decimal", "with-uuid"] }
