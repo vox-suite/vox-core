@@ -182,11 +182,39 @@ async fn topology(
     State(state): State<AppState>,
     Tenant(tenant): Tenant,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let timeline_instance = state.service.timeline_instance(tenant).await?;
+    let (snapshot, _) = load_topology(&state, tenant).await?;
+    Ok(Json(snapshot))
+}
+
+async fn connections_snapshot(
+    State(state): State<AppState>,
+    Tenant(tenant): Tenant,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (accounts, (topology, links)) = tokio::try_join!(
+        async { Ok::<_, ApiError>(state.service.account_statuses(tenant).await?) },
+        load_topology(&state, tenant),
+    )?;
+    Ok(Json(json!({
+        "accounts": accounts,
+        "topology": topology,
+        "module_links": {"links": links},
+    })))
+}
+
+async fn load_topology(
+    state: &AppState,
+    tenant: Uuid,
+) -> Result<(serde_json::Value, Vec<vox_core::module_links::ModuleLink>), ApiError> {
+    let module_links = state.service.module_links();
+    let (timeline_instance, contracts, links) = tokio::try_join!(
+        state.service.timeline_instance(tenant),
+        state.service.connector_contracts(tenant),
+        async { Ok::<_, ConnectionError>(module_links.list(tenant).await?) },
+    )?;
+    let storage = state.service.storage_edges(tenant).await?;
     let providers = state.service.provider_availability();
     let (mut modules, mut edges) =
         vox_core::module_catalog(providers, state.agent.is_some(), timeline_instance);
-    let contracts = state.service.connector_contracts(tenant).await?;
     for module in &mut modules {
         if let Some(provider) = Provider::ALL
             .into_iter()
@@ -200,17 +228,16 @@ async fn topology(
         }
     }
     edges.retain(|edge| edge.allowed_by_contract(&contracts));
-    let storage = state.service.storage_edges(tenant).await?;
     edges.extend(
         storage
             .iter()
             .filter_map(|edge| edge.sync_contract_edge(&contracts)),
     );
     edges.extend(storage);
-    let links = state.service.module_links().list(tenant).await?;
     edges.extend(vox_core::module_links::ModuleLinks::edges(&links));
-    Ok(Json(
+    Ok((
         json!({ "coverage": "partial", "modules": modules, "edges": edges }),
+        links,
     ))
 }
 
@@ -763,6 +790,7 @@ fn app(state: AppState) -> Router {
         .route("/health/ready", get(ready))
         .route("/v1/connector-accounts", get(accounts))
         .route("/v1/connector-accounts/topology", get(topology))
+        .route("/v1/connector-accounts/snapshot", get(connections_snapshot))
         .route(
             "/v1/connector-accounts/{provider}/contract",
             post(save_connector_contract),

@@ -131,7 +131,22 @@ async fn timeline_projection_depends_on_a_live_owned_export_link() {
     )
     .await;
     let link_id = link["id"].as_str().unwrap();
-    let graph = read(get("/topology", "writer").send().await.unwrap()).await;
+    let snapshot = read(get("/snapshot", "writer").send().await.unwrap()).await;
+    assert!(
+        snapshot["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|account| { account["instance_id"] == instance })
+    );
+    assert!(
+        snapshot["module_links"]["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["id"] == link_id)
+    );
+    let graph = &snapshot["topology"];
     assert!(graph["edges"].as_array().unwrap().iter().any(|edge| {
         edge["id"] == link_id
             && edge["from"] == "timeline"
@@ -214,7 +229,15 @@ async fn timeline_projection_depends_on_a_live_owned_export_link() {
         read(entries("writer").send().await.unwrap()).await["events"],
         json!([])
     );
-    let graph = read(get("/topology", "writer").send().await.unwrap()).await;
+    let snapshot = read(get("/snapshot", "writer").send().await.unwrap()).await;
+    assert!(
+        !snapshot["module_links"]["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["id"] == link_id)
+    );
+    let graph = &snapshot["topology"];
     assert!(
         !graph["edges"]
             .as_array()

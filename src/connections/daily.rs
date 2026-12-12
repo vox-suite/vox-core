@@ -11,6 +11,20 @@ use vox_connections::providers::{
 use super::{ConnectedAccount, ConnectionError, ConnectionService, Provider, Result};
 use crate::{backend, column, stmt};
 
+// Expired running jobs use the same retry interval as recorded failures.
+const DUE_ACCOUNTS: &str = "SELECT a.tenant_id, a.instance_id FROM vox_connectors.accounts a
+                 JOIN vox_storage.bindings b USING (tenant_id, instance_id)
+                 LEFT JOIN vox_connectors.module_contracts c ON c.tenant_id = a.tenant_id AND c.module = a.provider
+                 WHERE a.provider = ANY($1) AND (a.provider <> 'github' OR cardinality(a.github_repositories) > 0)
+                   AND b.active AND a.sync_error IS DISTINCT FROM 'reconnect_required'
+                   AND COALESCE((c.contract->>'sync_to_database')::boolean, TRUE)
+                   AND (a.sync_state <> 'running' OR a.sync_deadline <= now())
+                   AND (a.last_attempt_at IS NULL OR a.last_attempt_at <= now() -
+                       CASE WHEN a.sync_error = 'rate_limited' THEN interval '2 hours'
+                            WHEN a.sync_state IN ('failed', 'running') OR a.provider = 'spotify' THEN interval '15 minutes'
+                            ELSE interval '1 day' END)
+                 ORDER BY a.last_attempt_at NULLS FIRST LIMIT 8";
+
 #[derive(Serialize)]
 pub struct GithubRepositories {
     repositories: Vec<github::Repository>,
@@ -91,6 +105,7 @@ impl ConnectionService {
             .query_one(stmt(
                 "UPDATE vox_connectors.accounts a
              SET github_repositories = $3,
+                 page_checkpoint = CASE WHEN a.github_repositories = $3 THEN a.page_checkpoint END,
                  github_synced_through = CASE WHEN a.github_repositories = $3
                      THEN a.github_synced_through ELSE NULL END,
                  github_branch_heads = CASE WHEN a.github_repositories = $3
@@ -145,21 +160,35 @@ impl ConnectionService {
         ))
     }
 
-    pub(super) async fn save_github_heads(
+    pub(super) async fn save_github_progress(
         &self,
-        tenant: Uuid,
-        instance: Uuid,
+        pages: &super::page_checkpoint::PageCheckpoint<'_>,
         selected: Vec<String>,
-        heads: github::BranchHeads,
-    ) -> Result<()> {
-        let heads =
-            serde_json::to_value(heads).map_err(|_| vox_connections::StorageError::Backend)?;
-        self.storage.admin.execute(stmt(
-            "UPDATE vox_connectors.accounts SET github_branch_heads = $4, github_metadata_version = 2
-             WHERE tenant_id = $1 AND instance_id = $2 AND provider = 'github' AND github_repositories = $3",
-            [tenant.into(), instance.into(), selected.into(), heads.into()],
+        progress: github::RepositorySync,
+    ) -> Result<vox_connections::providers::SyncReport> {
+        let heads = serde_json::to_value(progress.heads)
+            .map_err(|_| vox_connections::StorageError::Backend)?;
+        let updated = self.storage.admin.execute(stmt(
+            "UPDATE vox_connectors.accounts a
+             SET github_branch_heads = $4, github_metadata_version = 2,
+                 github_synced_through = $5::timestamptz - interval '2 minutes', page_checkpoint = NULL
+             FROM vox_storage.bindings b
+             WHERE a.tenant_id = $1 AND a.instance_id = $2 AND a.provider = 'github'
+               AND a.github_repositories = $3 AND a.sync_run_id IS NOT DISTINCT FROM $6::uuid
+               AND (b.tenant_id, b.instance_id) = (a.tenant_id, a.instance_id) AND b.active",
+            [
+                pages.tenant.into(),
+                pages.account.instance_id.into(),
+                selected.into(),
+                heads.into(),
+                progress.started_at.into(),
+                pages.run.into(),
+            ],
         )).await.map_err(backend)?;
-        Ok(())
+        if updated.rows_affected() == 0 {
+            return Err(vox_connections::StorageError::StaleSync.into());
+        }
+        Ok(progress.report)
     }
 
     pub async fn start_import(
@@ -234,20 +263,11 @@ impl ConnectionService {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
-            let rows = self.storage.admin.query_all(stmt(
-                "SELECT a.tenant_id, a.instance_id FROM vox_connectors.accounts a
-                 JOIN vox_storage.bindings b USING (tenant_id, instance_id)
-                 LEFT JOIN vox_connectors.module_contracts c ON c.tenant_id = a.tenant_id AND c.module = a.provider
-                 WHERE a.provider = ANY($1) AND (a.provider <> 'github' OR cardinality(a.github_repositories) > 0)
-                   AND b.active AND a.sync_error IS DISTINCT FROM 'reconnect_required'
-                   AND COALESCE((c.contract->>'sync_to_database')::boolean, TRUE)
-                   AND (a.sync_state <> 'running' OR a.sync_deadline <= now())
-                   AND (a.last_attempt_at IS NULL OR a.last_attempt_at <= now() -
-                       CASE WHEN a.sync_error = 'rate_limited' THEN interval '2 hours'
-                            WHEN a.sync_state = 'failed' OR a.provider = 'spotify' THEN interval '15 minutes'
-                            ELSE interval '1 day' END)
-                 ORDER BY a.last_attempt_at NULLS FIRST LIMIT 8", [providers.clone().into()],
-            )).await;
+            let rows = self
+                .storage
+                .admin
+                .query_all(stmt(DUE_ACCOUNTS, [providers.clone().into()]))
+                .await;
             match rows {
                 Ok(rows) => {
                     for row in rows {
@@ -264,5 +284,55 @@ impl ConnectionService {
                 Err(error) => tracing::warn!(%error, "Could not schedule daily connector sync"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sea_orm::TransactionTrait;
+
+    #[tokio::test]
+    #[ignore = "requires the isolated database created by deploy/verify.sh"]
+    async fn scheduler_retries_expired_sync_without_claiming_a_live_lease() {
+        let storage = crate::StorageHost::connect(
+            &std::env::var("VOX_TEST_ADMIN_URL").unwrap(),
+            &std::env::var("VOX_TEST_RUNTIME_URL").unwrap(),
+        )
+        .await
+        .unwrap();
+        let tx = storage.admin.begin().await.unwrap();
+        let tenant = Uuid::new_v4();
+        let expired = Uuid::new_v4();
+        let live = Uuid::new_v4();
+        for (instance, lease_offset) in [(expired, -2), (live, 2)] {
+            tx.execute(stmt(
+                "INSERT INTO vox_storage.bindings(instance_id, tenant_id, module, grants)
+                 VALUES ($1,$2,'github','[]')",
+                [instance.into(), tenant.into()],
+            ))
+            .await
+            .unwrap();
+            tx.execute(stmt(
+                "INSERT INTO vox_connectors.accounts(instance_id,tenant_id,provider,account_id,
+                    credentials, github_repositories, sync_state, sync_run_id, last_attempt_at, sync_deadline)
+                 VALUES ($1,$2,'github',$3,''::bytea,ARRAY['sample/repo'],'running',$4,
+                    now()-interval '16 minutes',now()+make_interval(mins => $5))",
+                [instance.into(), tenant.into(), instance.to_string().into(), Uuid::new_v4().into(), lease_offset.into()],
+            ))
+            .await
+            .unwrap();
+        }
+        let due = tx
+            .query_all(stmt(DUE_ACCOUNTS, [vec!["github".to_owned()].into()]))
+            .await
+            .unwrap();
+        let matches = |id: Uuid| {
+            due.iter()
+                .any(|row| column::<Uuid>(row, "instance_id").ok() == Some(id))
+        };
+        assert!(matches(expired));
+        assert!(!matches(live));
+        tx.rollback().await.unwrap();
     }
 }

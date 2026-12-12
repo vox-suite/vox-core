@@ -4,7 +4,7 @@ use vox_connections::providers::{
 };
 
 use super::{
-    ConnectedAccount, ConnectionService, Provider, Result, page_checkpoint::PageCheckpoint,
+    ConnectionService, Provider, Result, page_checkpoint::PageCheckpoint,
     spotify_history::Checkpoints,
 };
 use crate::ScopedStorage;
@@ -64,7 +64,7 @@ impl ConnectionService {
                     .invoke(self.devrev()?, &store, id, token)
                     .await?
             }
-            Provider::Github => self.sync_github(tenant, &account, &store, token).await?,
+            Provider::Github => self.sync_github(&pages, &store, token).await?,
             Provider::Steam => {
                 spec.function::<steam::SyncPlaytime>()?
                     .invoke(self.steam()?.0, &store, id)
@@ -76,14 +76,15 @@ impl ConnectionService {
 
     async fn sync_github(
         &self,
-        tenant: Uuid,
-        account: &ConnectedAccount,
+        pages: &PageCheckpoint<'_>,
         store: &ScopedStorage,
         token: &str,
     ) -> Result<SyncReport> {
-        let instance = account.instance_id;
-        let (selected, since, mut heads) = self.github_selection(tenant, instance).await?;
-        let report = account
+        let account = pages.account;
+        let (selected, since, heads) = self
+            .github_selection(pages.tenant, account.instance_id)
+            .await?;
+        let progress = account
             .provider
             .spec()
             .function::<github::SyncRepositories>()?
@@ -95,12 +96,11 @@ impl ConnectionService {
                 github::RepositorySelection {
                     repositories: &selected,
                     since,
-                    branch_heads: &mut heads,
+                    branch_heads: &heads,
                 },
+                pages,
             )
             .await?;
-        self.save_github_heads(tenant, instance, selected, heads)
-            .await?;
-        Ok(report)
+        self.save_github_progress(pages, selected, progress).await
     }
 }

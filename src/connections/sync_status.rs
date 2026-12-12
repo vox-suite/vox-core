@@ -240,9 +240,7 @@ impl ConnectionService {
                 "UPDATE vox_connectors.accounts SET sync_run_id = NULL, sync_deadline = NULL,
                  sync_state = CASE WHEN $4::text IS NULL THEN 'succeeded' ELSE 'failed' END,
                  sync_error = $4, sync_counts = COALESCE($5::jsonb, sync_counts),
-                 last_synced_at = CASE WHEN $4::text IS NULL THEN now() ELSE last_synced_at END,
-                 github_synced_through = CASE WHEN provider = 'github' AND $4::text IS NULL
-                     THEN last_attempt_at - interval '2 minutes' ELSE github_synced_through END
+                 last_synced_at = CASE WHEN $4::text IS NULL THEN now() ELSE last_synced_at END
              WHERE tenant_id = $1 AND instance_id = $2 AND sync_run_id = $3",
                 [
                     tenant.into(),
