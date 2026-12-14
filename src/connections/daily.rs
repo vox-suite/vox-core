@@ -8,8 +8,9 @@ use vox_connections::providers::{
     Account, LinkedAccount, ProviderError, SyncReport, Tokens, github, steam, youtube,
 };
 
+use super::playstation_import::{self, ImportGameplay};
 use super::{ConnectedAccount, ConnectionError, ConnectionService, Provider, Result};
-use crate::{backend, column, stmt};
+use crate::{backend, column, module_links::LinkRequest, stmt};
 
 // Expired running jobs use the same retry interval as recorded failures.
 const DUE_ACCOUNTS: &str = "SELECT a.tenant_id, a.instance_id FROM vox_connectors.accounts a
@@ -197,10 +198,14 @@ impl ConnectionService {
     ) -> Result<()> {
         let source = match provider {
             Provider::Youtube => "Google Takeout",
+            Provider::PlayStation => "Sony data export",
             _ => return Err(ConnectionError::NotFound),
         };
         if contents.trim().is_empty() || contents.len() > 24 * 1024 * 1024 {
             return Err(ProviderError::Authorization.into());
+        }
+        if provider == Provider::PlayStation {
+            playstation_import::parse(&contents)?;
         }
         let account = self
             .save_account(
@@ -221,6 +226,14 @@ impl ConnectionService {
                 None,
             )
             .await?;
+        if provider == Provider::PlayStation {
+            self.module_links()
+                .create(
+                    tenant,
+                    LinkRequest::playstation_gameplay(account.instance_id),
+                )
+                .await?;
+        }
         self.start_job(
             tenant,
             account.instance_id,
@@ -239,6 +252,13 @@ impl ConnectionService {
     ) -> Result<SyncReport> {
         let storage = self.storage.open(tenant, instance).await?;
         Ok(match provider {
+            Provider::PlayStation => {
+                provider
+                    .spec()
+                    .function::<ImportGameplay>()?
+                    .invoke(&storage, playstation_import::parse(contents)?)
+                    .await?
+            }
             Provider::Youtube => {
                 provider
                     .spec()

@@ -131,7 +131,10 @@ pub fn module_catalog(
     use crate::policy::{Rule, TopologyEdge};
     use serde_json::Value;
     let enabled = |spec: &ModuleSpec| match spec.kind {
-        ModuleKind::Connector => providers[&spec.id].as_bool().unwrap_or(false),
+        ModuleKind::Connector => {
+            spec.id == Provider::PlayStation.module()
+                || providers[&spec.id].as_bool().unwrap_or(false)
+        }
         _ if matches!(spec.id.as_str(), "agent" | "orchestrator" | "model") => agent_enabled,
         _ => true,
     };
@@ -154,13 +157,36 @@ pub fn module_catalog(
                 if enabled(spec) {
                     edges.push(TopologyEdge::module_functions(provider.module()));
                 }
-                serde_json::to_value(provider.functions())
-                    .expect("connector functions are serializable")
+                let mut functions = provider.functions();
+                if provider == Provider::PlayStation {
+                    use crate::connections::playstation_import::{EXPORT, EmitGameplay};
+                    use vox_connections::{FunctionOperation, ModuleFunction};
+                    if providers[provider.module()] != true {
+                        value["setup"] = Value::Null;
+                        functions.retain(|function| matches!(
+                            function.operation, FunctionOperation::Import | FunctionOperation::Emit
+                        ) && function.resource == Some(crate::connections::playstation_import::RESOURCE));
+                    }
+                    if let Some(emit) = functions.iter_mut().find(|f| f.id == EmitGameplay::FUNCTION.id) {
+                        emit.event_export = Some(EXPORT);
+                    }
+                }
+                serde_json::to_value(functions).expect("connector functions are serializable")
             } else if spec.id == crate::timeline::MODULE {
                 edges.push(TopologyEdge::module_functions(crate::timeline::MODULE));
                 crate::timeline::capabilities()
             } else if spec.id == crate::meetings::MODULE {
-                serde_json::to_value(spec.functions).expect("meeting functions are serializable")
+                use vox_connections::ModuleFunction;
+                let mut functions = serde_json::to_value(spec.functions)
+                    .expect("meeting functions are serializable");
+                if let Some(function) = functions.as_array_mut().and_then(|functions| {
+                    functions.iter_mut().find(|function| {
+                        function["id"] == crate::meetings::EmitMeeting::FUNCTION.id
+                    })
+                }) {
+                    function["event_export"] = crate::meetings::ACTIVITY_EXPORT.into();
+                }
+                functions
             } else {
                 crate::agent::capabilities(&spec.id).into()
             };

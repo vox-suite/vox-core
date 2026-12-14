@@ -8,7 +8,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use vox_core::meetings::transcription::{
-    Error, MAX_TRACK_BYTES, Progress, TranscribeTrack, Transcriber,
+    Error, MAX_TRACK_BYTES, Progress, TranscribeTrack, Transcriber, TranslateTranscript,
 };
 
 impl From<Error> for ApiError {
@@ -17,6 +17,7 @@ impl From<Error> for ApiError {
             Error::InvalidTicket => Self(StatusCode::NOT_FOUND, "unknown_transcription"),
             Error::Busy => Self(StatusCode::TOO_MANY_REQUESTS, "transcription_busy"),
             Error::Provider => Self(StatusCode::BAD_GATEWAY, "transcription_unavailable"),
+            Error::InvalidTracks => Self(StatusCode::BAD_REQUEST, "invalid_transcription_tracks"),
         }
     }
 }
@@ -90,4 +91,21 @@ pub(super) async fn remove(
 ) -> Result<StatusCode, ApiError> {
     provider(&state)?.remove(tenant, &input.ticket).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub(super) struct Tracks {
+    tickets: Vec<String>,
+}
+
+pub(super) async fn translate(
+    State(state): State<AppState>,
+    Tenant(tenant): Tenant,
+    Json(input): Json<Tracks>,
+) -> Result<Json<Value>, ApiError> {
+    vox_core::modules::spec(vox_core::meetings::MODULE)
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "meetings_unavailable"))?
+        .function::<TranslateTranscript>()?;
+    let tracks = provider(&state)?.translate(tenant, &input.tickets).await?;
+    Ok(Json(json!({ "tracks": tracks })))
 }

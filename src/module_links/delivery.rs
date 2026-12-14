@@ -15,9 +15,37 @@ async fn read_export<G, F>(
 where
     F: Future<Output = Result<(Option<Record>, G)>>,
 {
-    modules::spec(module)
-        .ok_or(StorageError::NotFound)?
-        .activity_function(export)?
+    if module == crate::meetings::MODULE
+        && export.id == crate::meetings::ACTIVITY_EXPORT
+        && export.resource == crate::meetings::RESOURCE
+    {
+        modules::spec(module)
+            .ok_or(StorageError::NotFound)?
+            .function::<crate::meetings::EmitMeeting>()?;
+        let (record, guard) = read().await?;
+        return Ok((
+            record.map(crate::meetings::project_activity).transpose()?,
+            guard,
+        ));
+    }
+    use crate::connections::{Provider, playstation_import};
+    let spec = modules::spec(module).ok_or(StorageError::NotFound)?;
+    if module == Provider::PlayStation.module()
+        && export.id == playstation_import::EXPORT
+        && export.resource == playstation_import::RESOURCE
+    {
+        spec.function::<playstation_import::EmitGameplay>()?;
+        let (record, guard) = read().await?;
+        let projection = record.and_then(|record| {
+            let data = export.project(&record.data)?;
+            Some(ActivityChange::Upsert(vox_connections::ProjectedRecord {
+                receipt: record.receipt,
+                data,
+            }))
+        });
+        return Ok((projection, guard));
+    }
+    spec.activity_function(export)?
         .invoke(export, read)
         .await
 }

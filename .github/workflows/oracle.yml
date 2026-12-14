@@ -104,6 +104,7 @@ jobs:
           VOX_GMAIL_ENABLED: ${{ vars.VOX_GMAIL_ENABLED }}
           VOX_DEVREV_ENABLED: ${{ vars.VOX_DEVREV_ENABLED }}
           VOX_AGENT_MODEL: ${{ vars.VOX_AGENT_MODEL || 'gemini-3.1-flash-lite' }}
+          VOX_MEETINGS_GEMINI_KEY_SECRET: ${{ vars.VOX_MEETINGS_GEMINI_KEY_SECRET }}
         run: python3 release/gcloud-env.py release
       - name: Install the verified release over SSH
         env:

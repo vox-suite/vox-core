@@ -299,7 +299,7 @@ impl<'a> Timeline<'a> {
             checked_times(start, input.end_at)?;
         }
         if input.source.as_ref().is_some_and(|source| {
-            source != MODULE && crate::connections::Provider::for_module(source).is_none()
+            source != MODULE && source != crate::meetings::MODULE && crate::connections::Provider::for_module(source).is_none()
         }) {
             return Err(invalid("unknown Timeline source"));
         }
@@ -617,6 +617,17 @@ impl<'a> Timeline<'a> {
             .and_then(Value::as_str)
             .and_then(|time| time.parse().ok())
             .ok_or_else(|| invalid("activity timestamp is invalid"))?;
+        let ended_at = (source_module == crate::meetings::MODULE)
+            .then(|| metadata.get("duration_seconds").and_then(Value::as_i64))
+            .flatten()
+            .and_then(|seconds| occurred_at.checked_add_signed(Duration::seconds(seconds)))
+            .or_else(|| {
+                if source_module != crate::connections::Provider::PlayStation.module() {
+                    return None;
+                }
+                metadata.get("ended_at")?.as_str()?.parse().ok()
+            });
+        checked_times(occurred_at, ended_at)?;
         let summary = metadata
             .get("description")
             .and_then(Value::as_str)
@@ -637,7 +648,7 @@ impl<'a> Timeline<'a> {
             order: SourceOrder::Revision(source.revision),
             data: data(json!({
                 "title": validated_title(title)?, "occurred_at": occurred_at, "time_precision": "second",
-                "summary": summary, "content_json": json!(metadata).to_string(),
+                "summary": summary, "ended_at": ended_at, "content_json": json!(metadata).to_string(),
                 "input_link": link, "source_module": source_module,
                 "source_instance": reference.instance_id, "source_record": reference.record_id,
             }))?,

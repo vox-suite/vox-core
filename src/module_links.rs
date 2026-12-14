@@ -69,6 +69,18 @@ const RECEIVERS: &[InputBinding] = &[InputBinding {
 }];
 
 impl LinkRequest {
+    pub(crate) fn playstation_gameplay(instance_id: Uuid) -> Self {
+        Self {
+            source: Source {
+                module: crate::connections::Provider::PlayStation.module().into(),
+                instance_id,
+                export: crate::connections::playstation_import::EXPORT.into(),
+            },
+            target_module: crate::timeline::MODULE.into(),
+            input: crate::timeline::INPUT.into(),
+        }
+    }
+
     fn contract(&self) -> Result<(&'static Export, &'static Input, &'static InputBinding)> {
         // An input declaration only becomes callable through a registered host receiver.
         if self.source.module == self.target_module {

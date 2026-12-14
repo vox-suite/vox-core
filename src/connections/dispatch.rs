@@ -38,7 +38,10 @@ impl ConnectionService {
             .into_iter()
             .find(|function| function.id == function_id)
             .ok_or(ConnectionError::NotFound)?;
-        if self.provider_availability()[provider.module()] != true {
+        if self.provider_availability()[provider.module()] != true
+            && !(provider == Provider::PlayStation
+                && function.operation == FunctionOperation::Import)
+        {
             return Err(ConnectionError::Unavailable);
         }
         match function.operation {

@@ -5,6 +5,9 @@ use ring::hmac;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::time::Duration;
+
+mod translation;
+use translation::Translator;
 use uuid::Uuid;
 
 use vox_connections::{ConnectorFunction, FunctionOperation, ModelAccess, ModuleFunction};
@@ -28,6 +31,25 @@ impl ModuleFunction for TranscribeTrack {
     };
 }
 
+pub struct TranslateTranscript;
+
+impl ModuleFunction for TranslateTranscript {
+    const MODULE: &'static str = super::MODULE;
+    const FUNCTION: ConnectorFunction = ConnectorFunction {
+        id: "translate_meeting_transcript",
+        label: "Translate meeting transcript",
+        icon: "languages",
+        purpose: "Render Hindi in Latin script and other languages in English across a completed meeting",
+        operation: FunctionOperation::Import,
+        resource: None,
+        input_schema: "meetings.transcription_tickets.v1",
+        output_schema: "meetings.translated_tracks.v1",
+        event_export: None,
+        export_id: None,
+        model_access: ModelAccess::None,
+    };
+}
+
 pub const MAX_TRACK_BYTES: u64 = 16_000 * 2 * 7_200 + 44;
 const TICKET_LIFETIME_HOURS: i64 = 72;
 
@@ -37,6 +59,7 @@ pub struct Transcriber {
     api_key: String,
     ticket_key: hmac::Key,
     uploads: tokio::sync::Semaphore,
+    translator: Option<Translator>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -47,6 +70,8 @@ pub enum Error {
     Busy,
     #[error("The transcription service is unavailable")]
     Provider,
+    #[error("Expected one or two distinct transcription tickets")]
+    InvalidTracks,
 }
 
 #[derive(Deserialize)]
@@ -104,7 +129,15 @@ impl Transcriber {
             api_key,
             ticket_key: hmac::Key::new(hmac::HMAC_SHA256, key),
             uploads: tokio::sync::Semaphore::new(8),
+            translator: None,
         })
+    }
+
+    pub fn with_translation(mut self, gemini_key: String) -> Self {
+        if !gemini_key.trim().is_empty() {
+            self.translator = Some(Translator::new(self.client.clone(), gemini_key));
+        }
+        self
     }
 
     fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
@@ -235,6 +268,34 @@ impl Transcriber {
         }
     }
 
+    pub async fn translate(
+        &self,
+        tenant: Uuid,
+        tickets: &[String],
+    ) -> Result<Option<Vec<Vec<Segment>>>, Error> {
+        if !(1..=2).contains(&tickets.len()) {
+            return Err(Error::InvalidTracks);
+        }
+        let ids = tickets
+            .iter()
+            .map(|ticket| self.authorization(tenant, ticket))
+            .collect::<Result<Vec<_>, _>>()?;
+        if ids.len() == 2 && ids[0].0 == ids[1].0 {
+            return Err(Error::InvalidTracks);
+        }
+        let Some(translator) = &self.translator else {
+            return Ok(None);
+        };
+        let mut tracks = Vec::with_capacity(tickets.len());
+        for ticket in tickets {
+            let Progress::Complete { segments } = self.progress(tenant, ticket).await? else {
+                return Err(Error::Provider);
+            };
+            tracks.push(segments);
+        }
+        Ok(Some(translator.translate(tracks).await))
+    }
+
     pub async fn remove(&self, tenant: Uuid, ticket: &str) -> Result<(), Error> {
         let (id, _) = self.authorization(tenant, ticket)?;
         let response = self
@@ -323,6 +384,86 @@ mod tests {
         );
         assert!(provider.progress(Uuid::new_v4(), &ticket).await.is_err());
         provider.remove(tenant, &ticket).await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn combines_both_tracks_for_hinglish_and_translation_without_changing_timing() {
+        use axum::{
+            Json, Router,
+            extract::Path,
+            routing::{get, post},
+        };
+        let mic = Uuid::new_v4();
+        let system = Uuid::new_v4();
+        let app = Router::new()
+            .route("/transcript/{id}", get(|Path(id): Path<Uuid>| async move {
+                Json(json!({"id":id,"status":"completed","text":"fixture"}))
+            }))
+            .route("/transcript/{id}/sentences", get(move |Path(id): Path<Uuid>| async move {
+                if id == mic {
+                    Json(json!({"sentences":[
+                        {"start":900,"end":1250,"text":"API-v2: कल तक ready होगा।"},
+                        {"start":1800,"end":2100,"text":"Already Hinglish: kal tak. NEXT"}
+                    ]}))
+                } else {
+                    Json(json!({"sentences":[{"start":400,"end":650,"text":"Merci pour votre aide, Alex!"}]}))
+                }
+            }))
+            .route("/gemini-3.1-flash-lite:generateContent", post(|headers: axum::http::HeaderMap, Json(body): Json<serde_json::Value>| async move {
+                assert_eq!(headers["x-goog-api-key"], "gemini-fixture");
+                let transcript: serde_json::Value = serde_json::from_str(body["contents"][0]["parts"][0]["text"].as_str().unwrap()).unwrap();
+                if transcript[1]["text"] == "API-v2: kal तक ready hoga।" {
+                    assert_eq!(transcript[0]["text"], "Thank you for your help, Alex!");
+                    assert_eq!(transcript[2]["text"], "Already Hinglish: kal tak. NEXT");
+                    return Json(json!({"candidates":[{"finishReason":"STOP","content":{"parts":[
+                        {"text":json!([
+                            {"turn":1,"original":"तक","occurrence":0,"replacement":"tak","mode":"hinglish"},
+                            {"turn":2,"original":"NEXT","occurrence":0,"replacement":"next up","mode":"english"}
+                        ]).to_string()}
+                    ]}}]}));
+                }
+                assert_eq!(transcript, json!([
+                    {"id":0,"text":"Merci pour votre aide, Alex!"},
+                    {"id":1,"text":"API-v2: कल तक ready होगा।"},
+                    {"id":2,"text":"Already Hinglish: kal tak. NEXT"}
+                ]));
+                Json(json!({"candidates":[{"finishReason":"STOP","content":{"parts":[
+                    {"text":json!([
+                        {"turn":1,"original":"होगा","occurrence":0,"replacement":"hoga","mode":"hinglish"},
+                        {"turn":0,"original":"Merci pour votre aide","occurrence":0,"replacement":"Thank you for your help","mode":"english"},
+                        {"turn":1,"original":"कल","occurrence":0,"replacement":"kal","mode":"hinglish"},
+                        {"turn":2,"original":"NEXT","occurrence":0,"replacement":"next up","mode":"hinglish"},
+                        {"turn":0,"original":"Alex","occurrence":1,"replacement":"Al","mode":"english"}
+                    ]).to_string()}
+                ]}}]}))
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut provider = Transcriber::new("assembly-fixture".into(), &[7; 32]).unwrap();
+        provider.endpoint = url.clone();
+        let mut translator = Translator::new(provider.client.clone(), "gemini-fixture".into());
+        translator.endpoint = url;
+        provider.translator = Some(translator);
+        let tenant = Uuid::new_v4();
+        let expires = chrono::Utc::now().timestamp() + 600;
+        let tickets = [
+            provider.ticket(tenant, mic, expires),
+            provider.ticket(tenant, system, expires),
+        ];
+        assert!(provider.translate(Uuid::new_v4(), &tickets).await.is_err());
+        let converted = provider.translate(tenant, &tickets).await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_value(converted).unwrap(),
+            json!([
+                [
+                    {"start_ms":900,"end_ms":1250,"text":"API-v2: kal tak ready hoga।"},
+                    {"start_ms":1800,"end_ms":2100,"text":"Already Hinglish: kal tak. NEXT"}
+                ],
+                [{"start_ms":400,"end_ms":650,"text":"Thank you for your help, Alex!"}]
+            ])
+        );
         server.abort();
     }
 

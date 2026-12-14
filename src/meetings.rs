@@ -6,9 +6,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 use vox_connections::{
-    ConnectorFunction, Field, FieldType, FunctionOperation, Manifest, ModelAccess, ModuleFunction,
-    ModuleKind, ModuleSpec, RegisteredFunction, Resource, Result, Slot, SourceOrder, Storage,
-    StorageAccess, StorageError, Upsert,
+    ACTIVITY_SCHEMA, ActivityChange, ConnectorFunction, Export, Field, FieldType,
+    FunctionOperation, Manifest, ModelAccess, ModuleFunction, ModuleKind, ModuleSpec,
+    ProjectedRecord, Record, RegisteredFunction, Resource, Result, Slot, SourceOrder, Storage,
+    StorageAccess, StorageError, Update, Upsert,
 };
 
 use crate::{
@@ -19,7 +20,8 @@ use crate::{
 };
 
 pub const MODULE: &str = "meetings";
-const RESOURCE: &str = "records";
+pub(crate) const RESOURCE: &str = "records";
+pub(crate) const ACTIVITY_EXPORT: &str = "activity";
 const VERSION: i32 = 1;
 
 pub struct ReadSummary;
@@ -63,10 +65,65 @@ impl ModuleFunction for ReadTranscript {
     );
 }
 
-static FUNCTIONS: [RegisteredFunction; 3] = [
+pub struct EmitMeeting;
+impl ModuleFunction for EmitMeeting {
+    const MODULE: &'static str = MODULE;
+    const FUNCTION: ConnectorFunction = ConnectorFunction {
+        id: "emit_meeting_event",
+        label: "Publish meeting to Timeline",
+        icon: "calendar",
+        purpose: "Publish the meeting title, start, and recorded duration to linked Timeline.",
+        operation: FunctionOperation::Emit,
+        resource: Some(RESOURCE),
+        input_schema: "vox.record_committed.v1",
+        output_schema: "vox.record_change.v1",
+        // This host's typed activity adapter is registered in module_links::delivery.
+        event_export: None,
+        export_id: None,
+        model_access: ModelAccess::None,
+    };
+}
+
+pub(crate) fn project_activity(record: Record) -> Result<ActivityChange> {
+    let parse = |field| {
+        record
+            .data
+            .get(field)
+            .and_then(Value::as_str)
+            .ok_or(StorageError::Backend)
+    };
+    let listing: Listing =
+        serde_json::from_str(parse("listing")?).map_err(|_| StorageError::Backend)?;
+    let snapshot: Value =
+        serde_json::from_str(parse("snapshot")?).map_err(|_| StorageError::Backend)?;
+    let recorded_frames = ["mic_frames", "system_frames"]
+        .iter()
+        .filter_map(|key| snapshot[*key].as_u64())
+        .max()
+        .unwrap_or(0);
+    let mut data = vox_connections::Data::from_iter([
+        ("title".into(), json!(listing.title)),
+        ("occurred_at".into(), json!(parse("created")?)),
+        ("meeting_id".into(), json!(listing.id)),
+    ]);
+    if recorded_frames > 0 {
+        data.insert(
+            "duration_seconds".into(),
+            json!(recorded_frames.div_ceil(16_000).min(7_200)),
+        );
+    }
+    Ok(ActivityChange::Upsert(ProjectedRecord {
+        receipt: record.receipt,
+        data,
+    }))
+}
+
+static FUNCTIONS: [RegisteredFunction; 5] = [
     RegisteredFunction::new(&ReadSummary),
     RegisteredFunction::new(&ReadTranscript),
     RegisteredFunction::new(&transcription::TranscribeTrack),
+    RegisteredFunction::new(&transcription::TranslateTranscript),
+    RegisteredFunction::new(&EmitMeeting),
 ];
 
 pub fn spec() -> ModuleSpec {
@@ -113,6 +170,14 @@ pub fn spec() -> ModuleSpec {
         write: true,
         delete: false,
         purpose: "Save completed meetings and read the account’s meeting library",
+    });
+    spec.exports.push(Export {
+        id: ACTIVITY_EXPORT,
+        resource: RESOURCE.into(),
+        schema: ACTIVITY_SCHEMA,
+        fields: vec!["created", "listing"],
+        purpose: "Export meeting identity, title, time and duration to Timeline",
+        activity: None,
     });
     spec.slots.push(Slot {
         id: "workspace",
@@ -194,13 +259,37 @@ impl Meetings<'_> {
             .0
             .grant_installed_module_in(&tx, tenant, MODULE)
             .await?;
+        tx.execute(stmt(
+            "INSERT INTO vox_storage.module_links
+                (id, tenant_id, source_instance, source_module, source_export, target_module, target_input, source_resource)
+             VALUES ($1,$2,$3,'meetings','activity','timeline','activity','records')
+             ON CONFLICT DO NOTHING",
+            [Uuid::new_v4().into(), tenant.into(), scope.instance_id().into()],
+        )).await.map_err(backend)?;
         tx.commit().await.map_err(backend)?;
         Ok(scope)
     }
 
-    pub async fn save(&self, tenant: Uuid, capture: Capture) -> Result<()> {
+    pub async fn instance(&self, tenant: Uuid) -> Result<Uuid> {
+        Ok(self.scope(tenant).await?.instance_id())
+    }
+
+    // Serialize capture publication and a user rename so future capture revisions
+    // preserve the display title, including when the desktop retries a publish.
+    async fn lock_meeting(&self, tenant: Uuid, id: Uuid) -> Result<sea_orm::DatabaseTransaction> {
+        let tx = self.0.admin.begin().await.map_err(backend)?;
+        tx.query_one(stmt(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+            [format!("meeting-record:{tenant}:{id}").into()],
+        ))
+        .await
+        .map_err(backend)?;
+        Ok(tx)
+    }
+
+    pub async fn save(&self, tenant: Uuid, mut capture: Capture) -> Result<()> {
         let invalid = || StorageError::Invalid("invalid completed meeting snapshot".into());
-        let listing: Listing = serde_json::from_value({
+        let mut listing: Listing = serde_json::from_value({
             let mut value = capture.meeting.clone();
             let object = value.as_object_mut().ok_or_else(invalid)?;
             object.insert(
@@ -226,6 +315,16 @@ impl Meetings<'_> {
         let created = DateTime::<Utc>::from_timestamp_millis(listing.created_ms)
             .ok_or_else(invalid)?
             .to_rfc3339();
+        let scope = self.scope(tenant).await?;
+        let lock = self.lock_meeting(tenant, listing.id).await?;
+        let snapshot_obj = capture.meeting.as_object_mut().ok_or_else(invalid)?;
+        snapshot_obj.remove("display_title");
+        if let Some((_, previous)) = self.saved_snapshot(&scope, tenant, listing.id).await?
+            && let Some(title) = previous["display_title"].as_str()
+        {
+            listing.title = title.into();
+            snapshot_obj.insert("display_title".into(), json!(title));
+        }
         let snapshot = serde_json::to_string(&capture.meeting).map_err(|_| invalid())?;
         if snapshot.len() > 18_000_000 {
             return Err(invalid());
@@ -242,8 +341,7 @@ impl Meetings<'_> {
         ]
         .into_iter()
         .collect();
-        self.scope(tenant)
-            .await?
+        scope
             .upsert(
                 RESOURCE,
                 Upsert {
@@ -254,29 +352,47 @@ impl Meetings<'_> {
                 },
             )
             .await?;
+        lock.commit().await.map_err(backend)?;
         Ok(())
     }
 
-    async fn read_scope(
-        &self,
-        tenant: Uuid,
-    ) -> Result<(ScopedStorage, sea_orm::DatabaseTransaction, String)> {
-        let scope = self.scope(tenant).await?;
+    async fn read_table(scope: &ScopedStorage) -> Result<(sea_orm::DatabaseTransaction, String)> {
         let (tx, _) = scope.transaction(Some(RESOURCE), Operation::Read).await?;
         resource_lock(&tx, MODULE, RESOURCE, true).await?;
         let resource = registered(&tx, MODULE, RESOURCE)
             .await?
             .ok_or(StorageError::NotFound)?;
-        Ok((scope, tx, format!("vox_storage.{}", resource.table())))
+        Ok((tx, format!("vox_storage.{}", resource.table())))
     }
 
     pub async fn list(&self, tenant: Uuid, offset: u32, limit: u32) -> Result<Value> {
-        let (scope, tx, table) = self.read_scope(tenant).await?;
+        self.search(tenant, offset, limit, None).await
+    }
+
+    pub async fn search(
+        &self,
+        tenant: Uuid,
+        offset: u32,
+        limit: u32,
+        search: Option<String>,
+    ) -> Result<Value> {
+        let search = search
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        if search
+            .as_ref()
+            .is_some_and(|value| value.chars().count() > 200)
+        {
+            return Err(StorageError::Invalid("meeting search is too long".into()));
+        }
+        let scope = self.scope(tenant).await?;
+        let (tx, table) = Self::read_table(&scope).await?;
         let rows = tx
             .query_all(stmt(
                 format!(
-                    "SELECT f_listing AS listing
+                    "SELECT f_listing AS listing, f_summary <> '' AS has_recap
              FROM {table} WHERE tenant_id=$1 AND instance_id=$2 AND deleted_at IS NULL
+               AND ($5::text IS NULL OR strpos(lower(f_listing::jsonb ->> 'title'), lower($5)) > 0)
              ORDER BY f_created DESC, id DESC LIMIT $3 OFFSET $4"
                 ),
                 [
@@ -284,27 +400,42 @@ impl Meetings<'_> {
                     scope.instance_id().into(),
                     i64::from(limit.clamp(1, 100)).into(),
                     i64::from(offset).into(),
+                    search.into(),
                 ],
             ))
             .await
             .map_err(backend)?;
         tx.commit().await.map_err(backend)?;
-        let values: Vec<Listing> = rows
+        #[derive(Serialize)]
+        struct SearchResult {
+            #[serde(flatten)]
+            listing: Listing,
+            has_recap: bool,
+        }
+        let values: Vec<SearchResult> = rows
             .iter()
             .map(|row| {
                 let listing: String = column(row, "listing")?;
-                serde_json::from_str(&listing).map_err(|_| StorageError::Backend)
+                Ok(SearchResult {
+                    listing: serde_json::from_str(&listing).map_err(|_| StorageError::Backend)?,
+                    has_recap: column(row, "has_recap")?,
+                })
             })
             .collect::<Result<_>>()?;
         Ok(json!(values))
     }
 
-    pub async fn get(&self, tenant: Uuid, id: Uuid) -> Result<Value> {
-        let (scope, tx, table) = self.read_scope(tenant).await?;
+    async fn saved_snapshot(
+        &self,
+        scope: &ScopedStorage,
+        tenant: Uuid,
+        id: Uuid,
+    ) -> Result<Option<(Uuid, Value)>> {
+        let (tx, table) = Self::read_table(scope).await?;
         let row = tx
             .query_one(stmt(
                 format!(
-                    "SELECT f_snapshot FROM {table}
+                    "SELECT id, f_snapshot FROM {table}
              WHERE tenant_id=$1 AND instance_id=$2 AND deleted_at IS NULL AND provider_key=$3"
                 ),
                 [
@@ -314,11 +445,78 @@ impl Meetings<'_> {
                 ],
             ))
             .await
-            .map_err(backend)?
-            .ok_or(StorageError::NotFound)?;
+            .map_err(backend)?;
         tx.commit().await.map_err(backend)?;
-        let snapshot: String = column(&row, "f_snapshot")?;
-        serde_json::from_str(&snapshot).map_err(|_| StorageError::Backend)
+        row.map(|row| {
+            let snapshot: String = column(&row, "f_snapshot")?;
+            let snapshot = serde_json::from_str(&snapshot).map_err(|_| StorageError::Backend)?;
+            Ok((column(&row, "id")?, snapshot))
+        })
+        .transpose()
+    }
+
+    pub async fn get(&self, tenant: Uuid, id: Uuid) -> Result<Value> {
+        let scope = self.scope(tenant).await?;
+        let (_, mut snapshot) = self
+            .saved_snapshot(&scope, tenant, id)
+            .await?
+            .ok_or(StorageError::NotFound)?;
+        if let Some(title) = snapshot["display_title"].as_str() {
+            snapshot["title"] = json!(title);
+        }
+        Ok(snapshot)
+    }
+
+    pub async fn rename(&self, tenant: Uuid, id: Uuid, title: &str) -> Result<()> {
+        let title = title.trim();
+        if title.is_empty() || title.chars().count() > 200 || title.chars().any(char::is_control) {
+            return Err(StorageError::Invalid(
+                "meeting title must be 1 to 200 characters".into(),
+            ));
+        }
+        let scope = self.scope(tenant).await?;
+        let lock = self.lock_meeting(tenant, id).await?;
+        let (record_id, mut snapshot) = self
+            .saved_snapshot(&scope, tenant, id)
+            .await?
+            .ok_or(StorageError::NotFound)?;
+        let mut record = scope
+            .get(RESOURCE, record_id)
+            .await?
+            .ok_or(StorageError::NotFound)?;
+        let source = record
+            .data
+            .get("listing")
+            .and_then(Value::as_str)
+            .ok_or(StorageError::Backend)?;
+        let mut listing: Listing =
+            serde_json::from_str(source).map_err(|_| StorageError::Backend)?;
+        if listing.title != title {
+            listing.title = title.into();
+            snapshot["display_title"] = json!(title);
+            record.data.insert(
+                "listing".into(),
+                json!(serde_json::to_string(&listing).map_err(|_| StorageError::Backend)?),
+            );
+            record.data.insert(
+                "snapshot".into(),
+                json!(serde_json::to_string(&snapshot).map_err(|_| StorageError::Backend)?),
+            );
+            scope
+                .update(
+                    RESOURCE,
+                    record_id,
+                    Update {
+                        operation_id: Uuid::new_v4(),
+                        expected_revision: record.receipt.revision,
+                        schema_version: VERSION,
+                        data: record.data,
+                    },
+                )
+                .await?;
+        }
+        lock.commit().await.map_err(backend)?;
+        Ok(())
     }
 
     async fn excerpt(
@@ -332,7 +530,8 @@ impl Meetings<'_> {
             MeetingView::Summary => "f_summary",
             MeetingView::Transcript => "f_transcript",
         };
-        let (scope, tx, table) = self.read_scope(tenant).await?;
+        let scope = self.scope(tenant).await?;
+        let (tx, table) = Self::read_table(&scope).await?;
         let row = tx
             .query_one(stmt(
                 format!(
@@ -427,6 +626,9 @@ mod tests {
         let runtime = std::env::var("VOX_TEST_RUNTIME_URL").unwrap();
         let storage = StorageHost::connect(&admin, &runtime).await.unwrap();
         Meetings::initialize(&storage).await.unwrap();
+        crate::timeline::Timeline::initialize(&storage)
+            .await
+            .unwrap();
         let owner = Uuid::new_v4();
         let stranger = Uuid::new_v4();
         storage
@@ -443,6 +645,7 @@ mod tests {
             meeting: json!({
                 "id": id, "title":"Fixture call", "state":"captured", "revision":3,
                 "created_ms":1700000000000_i64, "updated_ms":1700000000100_i64,
+                "mic_frames":480000, "system_frames":160000,
                 "tracks":[{"source":"mic","segments":[{"text":"Private transcript"}]}],
             }),
             summary: "Approved summary".into(),
@@ -450,6 +653,25 @@ mod tests {
         };
         service.meetings().save(owner, capture()).await.unwrap();
         service.meetings().save(owner, capture()).await.unwrap();
+        let links = service.module_links();
+        links.deliver().await.unwrap();
+        let active = links.timeline_inputs(owner).await.unwrap();
+        assert_eq!(active.len(), 1);
+        let page = service
+            .timeline()
+            .query(owner, crate::timeline::Query::default(), &active)
+            .await
+            .unwrap();
+        let events = page["events"].as_array().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0]["event"]["content"],
+            json!({ "meeting_id": id, "duration_seconds": 30 })
+        );
+        assert_eq!(events[0]["evidence"][0]["source_type"], "meetings");
+        assert_eq!(events[0]["event"]["ended_at"], "2023-11-14T22:13:50Z");
+        assert!(!page.to_string().contains("Private transcript"));
+        let timeline_id = events[0]["event"]["id"].clone();
         let page = service.meetings().list(owner, 0, 20).await.unwrap();
         assert_eq!(page.as_array().unwrap().len(), 1);
         assert_eq!(page[0]["id"], id.to_string());
@@ -459,6 +681,82 @@ mod tests {
             "Fixture call"
         );
         assert!(service.meetings().get(stranger, id).await.is_err());
+        assert!(
+            service
+                .meetings()
+                .rename(stranger, id, "Other tenant")
+                .await
+                .is_err()
+        );
+        service
+            .meetings()
+            .rename(owner, id, "Launch readiness")
+            .await
+            .unwrap();
+        // Retried and newer captures must retain the title and remain searchable.
+        service.meetings().save(owner, capture()).await.unwrap();
+        let mut newer = capture();
+        newer.meeting["revision"] = json!(4);
+        newer.meeting["title"] = json!("AI-generated title");
+        service.meetings().save(owner, newer).await.unwrap();
+        assert_eq!(
+            service.meetings().get(owner, id).await.unwrap()["title"],
+            "Launch readiness"
+        );
+        links.deliver().await.unwrap();
+        let page = service
+            .timeline()
+            .query(owner, crate::timeline::Query::default(), &active)
+            .await
+            .unwrap();
+        assert_eq!(page["events"].as_array().unwrap().len(), 1);
+        assert_eq!(page["events"][0]["event"]["id"], timeline_id);
+        assert_eq!(page["events"][0]["event"]["title"], "Launch readiness");
+        links.delete(owner, active[0]).await.unwrap();
+        service.meetings().instance(owner).await.unwrap();
+        assert!(links.timeline_inputs(owner).await.unwrap().is_empty());
+        assert_eq!(
+            service
+                .timeline()
+                .query(owner, crate::timeline::Query::default(), &[])
+                .await
+                .unwrap()["events"],
+            json!([])
+        );
+        service
+            .meetings()
+            .0
+            .admin
+            .execute_unprepared(include_str!(
+                "../supabase/migrations/20261213000000_meetings_timeline.sql"
+            ))
+            .await
+            .unwrap();
+        links.deliver().await.unwrap();
+        let backfilled = links.timeline_inputs(owner).await.unwrap();
+        let page = service
+            .timeline()
+            .query(owner, crate::timeline::Query::default(), &backfilled)
+            .await
+            .unwrap();
+        assert_eq!(page["events"].as_array().unwrap().len(), 1);
+        assert_eq!(page["events"][0]["event"]["title"], "Launch readiness");
+        for (tenant, term, expected) in [
+            (owner, "  LAUNCH ", 1),
+            (owner, "Fixture", 0),
+            (stranger, "Launch", 0),
+        ] {
+            let page = service
+                .meetings()
+                .search(tenant, 0, 20, Some(term.into()))
+                .await
+                .unwrap();
+            assert_eq!(page.as_array().unwrap().len(), expected);
+            if expected == 1 {
+                assert_eq!(page[0]["id"], id.to_string());
+                assert_eq!(page[0]["has_recap"], true);
+            }
+        }
         assert!(
             service
                 .meeting_excerpt(owner, Some(id), MeetingView::Summary)

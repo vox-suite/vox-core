@@ -30,7 +30,7 @@ mod tests {
                 3 + if provider == Provider::Spotify {
                     0
                 } else {
-                    spec.exports.len()
+                    spec.exports.len() + usize::from(provider == Provider::PlayStation)
                 }
             );
             for function in functions {
@@ -64,6 +64,6 @@ mod tests {
                 }
             }
         }
-        assert_eq!(ids.len(), 30);
+        assert_eq!(ids.len(), 32);
     }
 }

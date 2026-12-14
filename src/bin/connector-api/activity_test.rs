@@ -99,8 +99,12 @@ async fn activity_socket_routes_committed_writes_only_to_the_owning_tenant() {
         .iter()
         .filter(|edge| edge["kind"] == "storage")
         .collect();
-    assert_eq!(observer_edges.len(), 1);
-    assert_eq!(observer_edges[0]["from"], "timeline");
+    assert_eq!(observer_edges.len(), 2);
+    assert!(observer_edges.iter().any(|edge| edge["from"] == "timeline"));
+    let observer_meetings = observer_edges
+        .iter()
+        .find(|edge| edge["from"] == "meetings")
+        .unwrap();
     let owner_topology: serde_json::Value = topology("writer").await.unwrap().json().await.unwrap();
     assert_eq!(owner_topology["coverage"], "partial");
     let edges: Vec<_> = owner_topology["edges"]
@@ -109,7 +113,12 @@ async fn activity_socket_routes_committed_writes_only_to_the_owning_tenant() {
         .iter()
         .filter(|edge| edge["kind"] == "storage")
         .collect();
-    assert_eq!(edges.len(), connectors.len() + 1);
+    assert_eq!(edges.len(), connectors.len() + 2);
+    let owner_meetings = edges
+        .iter()
+        .find(|edge| edge["from"] == "meetings")
+        .unwrap();
+    assert_ne!(owner_meetings["id"], observer_meetings["id"]);
     let spotify_edge = edges.iter().find(|edge| edge["from"] == "spotify").unwrap();
     assert_eq!(spotify_edge["operations"], json!(["read", "write"]));
     assert_eq!(spotify_edge["resource"], "playback");

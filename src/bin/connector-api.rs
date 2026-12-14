@@ -219,6 +219,7 @@ async fn load_topology(
     tenant: Uuid,
 ) -> Result<(serde_json::Value, Vec<vox_core::module_links::ModuleLink>), ApiError> {
     let module_links = state.service.module_links();
+    let meeting_instance = state.service.meetings().instance(tenant).await?;
     let (timeline_instance, contracts, links) = tokio::try_join!(
         state.service.timeline_instance(tenant),
         state.service.connector_contracts(tenant),
@@ -229,6 +230,9 @@ async fn load_topology(
     let (mut modules, mut edges) =
         vox_core::module_catalog(providers, state.agent.is_some(), timeline_instance);
     for module in &mut modules {
+        if module["id"] == vox_core::meetings::MODULE {
+            module["instance_id"] = json!(meeting_instance);
+        }
         if let Some(provider) = Provider::ALL
             .into_iter()
             .find(|p| module["id"] == p.module())
@@ -434,6 +438,7 @@ async fn set_meeting_access(
 struct MeetingPage {
     offset: Option<u32>,
     limit: Option<u32>,
+    search: Option<String>,
 }
 
 async fn list_meetings(
@@ -445,7 +450,12 @@ async fn list_meetings(
         state
             .service
             .meetings()
-            .list(tenant, page.offset.unwrap_or(0), page.limit.unwrap_or(20))
+            .search(
+                tenant,
+                page.offset.unwrap_or(0),
+                page.limit.unwrap_or(20),
+                page.search,
+            )
             .await
             .map_err(ConnectionError::from)?,
     ))
@@ -464,6 +474,26 @@ async fn get_meeting(
             .await
             .map_err(ConnectionError::from)?,
     ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MeetingTitle {
+    title: String,
+}
+
+async fn rename_meeting(
+    State(state): State<AppState>,
+    Tenant(tenant): Tenant,
+    Path(id): Path<Uuid>,
+    Json(input): Json<MeetingTitle>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .service
+        .meetings()
+        .rename(tenant, id, &input.title)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn save_meeting(
@@ -529,18 +559,28 @@ async fn ask_meeting(
     Ok(Json(json!({ "reply": reply })))
 }
 
+#[derive(Deserialize)]
+struct MeetingAnalysisOptions {
+    #[serde(default)]
+    include_title: bool,
+}
+
 async fn analyze_meeting(
     State(state): State<AppState>,
     Tenant(_): Tenant,
+    Query(options): Query<MeetingAnalysisOptions>,
     Json(input): Json<vox_shared::meetings::AnalysisRequest>,
-) -> Result<Json<vox_shared::meetings::AnalysisResponse>, ApiError> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let agent = state.agent.as_ref().ok_or(ApiError(
         StatusCode::SERVICE_UNAVAILABLE,
         "agent_unavailable",
     ))?;
-    Ok(Json(
-        agent.analyze_meeting(&input).await.map_err(agent_error)?,
-    ))
+    let (analysis, title) = agent.analyze_meeting(&input).await.map_err(agent_error)?;
+    let mut value = json!(analysis);
+    if options.include_title && let Some(title) = title {
+        value["suggested_title"] = json!(title);
+    }
+    Ok(Json(value))
 }
 
 async fn agent_chat(
@@ -837,7 +877,7 @@ fn app(state: AppState) -> Router {
         )
         .route(
             "/v1/connector-accounts/meetings/records/{id}",
-            get(get_meeting),
+            get(get_meeting).patch(rename_meeting),
         )
         .route(
             "/v1/connector-accounts/meetings/excerpt",
@@ -850,6 +890,10 @@ fn app(state: AppState) -> Router {
         .route(
             "/v1/connector-accounts/meetings/transcriptions/status",
             post(meeting_transcription::poll),
+        )
+        .route(
+            "/v1/connector-accounts/meetings/transcriptions/translate",
+            post(meeting_transcription::translate),
         )
         .route(
             "/v1/connector-accounts/meetings/analyze",
@@ -1023,9 +1067,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     tokio::spawn(Arc::clone(&service).poll_daily_connectors());
     tokio::spawn(Arc::clone(&service).poll_module_links());
-    let transcriber = env::var("ASSEMBLY_AI_API_KEY").ok().filter(|key| !key.trim().is_empty())
-        .map(|api_key| vox_core::meetings::transcription::Transcriber::new(api_key, &key))
-        .transpose()?.map(Arc::new);
+    let transcriber = env::var("ASSEMBLY_AI_API_KEY")
+        .ok()
+        .filter(|key| !key.trim().is_empty())
+        .map(|api_key| {
+            let transcriber = vox_core::meetings::transcription::Transcriber::new(api_key, &key)?;
+            let gemini_key = env::var("VOX_MEETINGS_GEMINI_API_KEY")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .or_else(|| env::var("GEMINI_API_KEY").ok());
+            Ok::<_, reqwest::Error>(Arc::new(match gemini_key {
+                Some(gemini_key) => transcriber.with_translation(gemini_key),
+                None => transcriber,
+            }))
+        })
+        .transpose()?;
     let state = AppState {
         service,
         transcriber,

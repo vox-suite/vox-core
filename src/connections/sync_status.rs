@@ -156,6 +156,7 @@ impl ConnectionService {
                  ON c.tenant_id = a.tenant_id AND c.module = a.provider
                JOIN vox_storage.bindings b ON b.tenant_id = a.tenant_id AND b.instance_id = a.instance_id
                WHERE a.tenant_id = $1 AND a.instance_id = $2 AND b.active
+                 AND ($4 OR a.provider <> 'playstation' OR a.account_id <> 'import')
              ), claimed AS (
                UPDATE vox_connectors.accounts SET sync_run_id = $3,
                  sync_deadline = now() + interval '8 minutes', sync_state = 'running',

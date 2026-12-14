@@ -8,6 +8,7 @@ mod functions;
 pub mod meeting_access;
 mod oauth_link;
 mod page_checkpoint;
+pub(crate) mod playstation_import;
 mod spotify_history;
 mod sync;
 mod sync_history;
@@ -101,7 +102,7 @@ impl Provider {
     pub(crate) fn module_spec(self) -> vox_connections::ModuleSpec {
         match self {
             Self::Spotify => spotify::module_spec(),
-            Self::PlayStation => playstation::module_spec(),
+            Self::PlayStation => playstation_import::spec(),
             Self::GoogleCalendar => google::Kind::Calendar.module_spec(),
             Self::Gmail => google::Kind::Gmail.module_spec(),
             Self::DevRev => devrev::module_spec(),
@@ -498,6 +499,18 @@ pub(crate) fn connector_event(
     resource: &str,
     export: Option<&str>,
 ) -> Option<(&'static str, &'static str)> {
+    if module == crate::meetings::MODULE && resource == crate::meetings::RESOURCE
+        && export.is_none_or(|export| export == crate::meetings::ACTIVITY_EXPORT)
+    {
+        use vox_connections::ModuleFunction;
+        return Some((crate::meetings::MODULE, crate::meetings::EmitMeeting::FUNCTION.id));
+    }
+    if module == playstation::MODULE && resource == playstation_import::RESOURCE
+        && export.is_none_or(|export| export == playstation_import::EXPORT)
+    {
+        use vox_connections::ModuleFunction;
+        return Some((playstation::MODULE, playstation_import::EmitGameplay::FUNCTION.id));
+    }
     let provider = Provider::for_module(module)?;
     provider
         .functions()
