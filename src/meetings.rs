@@ -12,12 +12,7 @@ use vox_connections::{
     StorageAccess, StorageError, Update, Upsert,
 };
 
-use crate::{
-    ScopedStorage, StorageHost, backend, column,
-    policy::Operation,
-    provisioning::{registered, resource_lock},
-    stmt,
-};
+use crate::{ScopedStorage, StorageHost, backend, column, stmt};
 
 pub const MODULE: &str = "meetings";
 pub(crate) const RESOURCE: &str = "records";
@@ -222,18 +217,6 @@ impl Excerpt {
 
 pub struct Meetings<'a>(pub &'a StorageHost);
 
-async fn find_scope(db: &impl ConnectionTrait, tenant: Uuid) -> Result<Option<Uuid>> {
-    db.query_one(stmt(
-        "SELECT instance_id FROM vox_storage.bindings WHERE tenant_id=$1 AND module=$2 AND active",
-        [tenant.into(), MODULE.into()],
-    ))
-    .await
-    .map_err(backend)?
-    .as_ref()
-    .map(|row| column(row, "instance_id"))
-    .transpose()
-}
-
 impl Meetings<'_> {
     pub async fn initialize(storage: &StorageHost) -> Result<()> {
         let spec = crate::modules::spec(MODULE).ok_or(StorageError::NotFound)?;
@@ -241,8 +224,12 @@ impl Meetings<'_> {
     }
 
     async fn scope(&self, tenant: Uuid) -> Result<ScopedStorage> {
-        if let Some(id) = find_scope(&self.0.admin, tenant).await? {
-            return self.0.open(tenant, id).await;
+        if let Some(scope) = self
+            .0
+            .active_module_scope(&self.0.admin, tenant, MODULE)
+            .await?
+        {
+            return Ok(scope);
         }
         let tx = self.0.admin.begin().await.map_err(backend)?;
         tx.query_one(stmt(
@@ -251,9 +238,9 @@ impl Meetings<'_> {
         ))
         .await
         .map_err(backend)?;
-        if let Some(id) = find_scope(&tx, tenant).await? {
+        if let Some(scope) = self.0.active_module_scope(&tx, tenant, MODULE).await? {
             tx.commit().await.map_err(backend)?;
-            return self.0.open(tenant, id).await;
+            return Ok(scope);
         }
         let scope = self
             .0
@@ -356,15 +343,6 @@ impl Meetings<'_> {
         Ok(())
     }
 
-    async fn read_table(scope: &ScopedStorage) -> Result<(sea_orm::DatabaseTransaction, String)> {
-        let (tx, _) = scope.transaction(Some(RESOURCE), Operation::Read).await?;
-        resource_lock(&tx, MODULE, RESOURCE, true).await?;
-        let resource = registered(&tx, MODULE, RESOURCE)
-            .await?
-            .ok_or(StorageError::NotFound)?;
-        Ok((tx, format!("vox_storage.{}", resource.table())))
-    }
-
     pub async fn list(&self, tenant: Uuid, offset: u32, limit: u32) -> Result<Value> {
         self.search(tenant, offset, limit, None).await
     }
@@ -386,7 +364,7 @@ impl Meetings<'_> {
             return Err(StorageError::Invalid("meeting search is too long".into()));
         }
         let scope = self.scope(tenant).await?;
-        let (tx, table) = Self::read_table(&scope).await?;
+        let (tx, table) = scope.read_resource(RESOURCE).await?;
         let rows = tx
             .query_all(stmt(
                 format!(
@@ -431,7 +409,7 @@ impl Meetings<'_> {
         tenant: Uuid,
         id: Uuid,
     ) -> Result<Option<(Uuid, Value)>> {
-        let (tx, table) = Self::read_table(scope).await?;
+        let (tx, table) = scope.read_resource(RESOURCE).await?;
         let row = tx
             .query_one(stmt(
                 format!(
@@ -531,7 +509,7 @@ impl Meetings<'_> {
             MeetingView::Transcript => "f_transcript",
         };
         let scope = self.scope(tenant).await?;
-        let (tx, table) = Self::read_table(&scope).await?;
+        let (tx, table) = scope.read_resource(RESOURCE).await?;
         let row = tx
             .query_one(stmt(
                 format!(
@@ -680,7 +658,10 @@ mod tests {
             service.meetings().get(owner, id).await.unwrap()["title"],
             "Fixture call"
         );
-        assert!(service.meetings().get(stranger, id).await.is_err());
+        assert!(matches!(
+            service.meetings().get(stranger, id).await,
+            Err(StorageError::NotFound)
+        ));
         assert!(
             service
                 .meetings()
@@ -785,5 +766,13 @@ mod tests {
                 .await
                 .is_err()
         );
+
+        let meetings = service.meetings();
+        let scope = meetings.scope(owner).await.unwrap();
+        meetings.0.revoke(owner, scope.instance_id()).await.unwrap();
+        assert!(matches!(
+            meetings.saved_snapshot(&scope, owner, id).await,
+            Err(StorageError::Denied)
+        ));
     }
 }

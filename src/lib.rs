@@ -52,6 +52,33 @@ pub(crate) fn column<T: sea_orm::TryGetable>(row: &QueryResult, name: &str) -> R
 }
 
 impl StorageHost {
+    pub(crate) async fn active_module_scope(
+        &self,
+        db: &impl ConnectionTrait,
+        tenant: Uuid,
+        module: &str,
+    ) -> Result<Option<ScopedStorage>> {
+        let row = db
+            .query_one(stmt(
+                "SELECT instance_id, generation FROM vox_storage.bindings
+                 WHERE tenant_id = $1 AND module = $2 AND active",
+                [tenant.into(), module.into()],
+            ))
+            .await
+            .map_err(backend)?;
+        row.map(|row| {
+            Ok(ScopedStorage {
+                db: self.runtime.clone(),
+                tenant,
+                instance: column(&row, "instance_id")?,
+                module: module.into(),
+                generation: column(&row, "generation")?,
+                activity: self.activity.clone(),
+            })
+        })
+        .transpose()
+    }
+
     pub async fn connect(admin_url: &str, runtime_url: &str) -> Result<Self> {
         let admin = Database::connect(admin_url).await.map_err(backend)?;
         let runtime = Database::connect(runtime_url).await.map_err(backend)?;
@@ -222,6 +249,36 @@ impl StorageHost {
 impl ScopedStorage {
     pub fn instance_id(&self) -> Uuid {
         self.instance
+    }
+
+    pub(crate) async fn read_resource(
+        &self,
+        resource: &str,
+    ) -> Result<(DatabaseTransaction, String)> {
+        let tx = self.db.begin().await.map_err(backend)?;
+        let row = tx
+            .query_one(stmt(
+                "SELECT binding_grants, resource_id FROM vox_storage.prepare_resource_read($1, $2, $3, $4, $5)",
+                [
+                    self.tenant.into(),
+                    self.instance.into(),
+                    self.module.clone().into(),
+                    self.generation.into(),
+                    resource.into(),
+                ],
+            ))
+            .await
+            .map_err(backend)?
+            .ok_or(StorageError::Denied)?;
+        let grants: Vec<Grant> = serde_json::from_value(column(&row, "binding_grants")?)
+            .map_err(|_| StorageError::Backend)?;
+        if !grants.iter().any(|grant| {
+            grant.resource == resource && grant.storage_rule(&self.module).allows(Operation::Read)
+        }) {
+            return Err(StorageError::Denied);
+        }
+        let id = column::<Option<Uuid>>(&row, "resource_id")?.ok_or(StorageError::NotFound)?;
+        Ok((tx, format!("vox_storage.r_{}", id.simple())))
     }
 
     pub(crate) async fn transaction(
