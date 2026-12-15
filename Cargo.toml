@@ -23,7 +23,7 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 vox-connections = { git = "https://github.com/vox-suite/vox-connections.git", rev = "ff17e165b38f44a8326620a73019f5055bd790c0" }
 
-vox-shared = { git = "https://github.com/vox-suite/vox-shared.git", rev = "7e8528283510b6668dc4a844ae782818e804d04c" }
+vox-shared = { git = "https://github.com/vox-suite/vox-shared.git", rev = "6f9d4711eb2052160bcb0f00216540b557787cf6" }
 jsonschema = { version = "0.57.0", default-features = false }
 
 [dev-dependencies]
