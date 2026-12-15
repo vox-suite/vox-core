@@ -11,6 +11,22 @@ use vox_connections::{
     StorageAccess, StorageError, Update, Upsert,
 };
 
+#[derive(Clone, Copy)]
+pub enum SuggestionSource {
+    Chat,
+    Voice,
+    DayEvent,
+}
+impl SuggestionSource {
+    fn origin(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Voice => "voice",
+            Self::DayEvent => "day_event",
+        }
+    }
+}
+
 pub const MODULE: &str = "tasks";
 const RESOURCE: &str = "items";
 pub struct Manage;
@@ -80,6 +96,8 @@ pub fn spec() -> ModuleSpec {
 
 #[derive(Serialize, Debug)]
 pub struct Task {
+    pub schema_version: u8,
+    pub assignee: &'static str,
     pub id: Uuid,
     pub title: String,
     pub state: String,
@@ -164,6 +182,8 @@ impl<'a> Tasks<'a> {
             .map(|r| {
                 let due = column(r, "f_due")?;
                 Ok(Task {
+                    schema_version: 2,
+                    assignee: "me",
                     id: column(r, "id")?,
                     title: column(r, "f_title")?,
                     state: effective(&column::<String>(r, "f_state")?, due, now).into(),
@@ -227,6 +247,7 @@ impl<'a> Tasks<'a> {
         tenant: Uuid,
         title: &str,
         due: Option<DateTime<Utc>>,
+        source: SuggestionSource,
     ) -> Result<()> {
         let date = due.unwrap_or_else(|| Utc::now() + Duration::days(7));
         if date <= Utc::now() {
@@ -239,7 +260,7 @@ impl<'a> Tasks<'a> {
             format!("agent:{}", Uuid::new_v4()),
             title,
             date,
-            "agent",
+            source.origin(),
             None,
             due.is_none(),
         )
@@ -314,7 +335,12 @@ impl<'a> Tasks<'a> {
             return Ok(());
         };
         for (i, a) in actions.iter().take(50).enumerate() {
+            let personal = analysis["debrief"]["schema_version"] == 3
+                && analysis["debrief"]["personal_turn_ids"]
+                    .as_array()
+                    .is_some_and(|ids| ids.contains(&a["evidence_ids"][0]));
             let origin = match a["owner"].as_str() {
+                Some("unknown") if personal => "meeting",
                 Some("me") => "meeting",
                 Some("unknown") if include_unknown => "meeting_unassigned",
                 _ => continue,

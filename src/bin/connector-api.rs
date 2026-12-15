@@ -623,6 +623,8 @@ struct MeetingAnalysisOptions {
     include_title: bool,
     #[serde(default)]
     include_debrief: bool,
+    #[serde(default)]
+    detailed: bool,
 }
 
 async fn analyze_meeting(
@@ -635,7 +637,10 @@ async fn analyze_meeting(
         StatusCode::SERVICE_UNAVAILABLE,
         "agent_unavailable",
     ))?;
-    let (analysis, title, debrief) = if options.include_debrief {
+    let (analysis, title, debrief) = if options.detailed {
+        let (analysis, title, debrief) = agent.detailed_recap(&input).await.map_err(agent_error)?;
+        (analysis, title, Some(debrief))
+    } else if options.include_debrief {
         let (analysis, title, debrief) = agent
             .analyze_meeting_with_debrief(&input)
             .await

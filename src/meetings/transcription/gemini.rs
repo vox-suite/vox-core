@@ -41,10 +41,6 @@ fn decode(text: &str, length: u64) -> Result<Vec<Segment>, Error> {
             || turn.end_ms > length
             || turn.text.trim().is_empty()
             || turn.text.len() > 4000
-            || turn
-                .text
-                .chars()
-                .any(|c| matches!(c, '\u{0900}'..='\u{097f}'))
         {
             return Err(Error::Provider);
         }
@@ -53,6 +49,13 @@ fn decode(text: &str, length: u64) -> Result<Vec<Segment>, Error> {
     Ok(turns)
 }
 
+fn needs_translation(segments: &[Segment]) -> bool {
+    segments.iter().any(|s| {
+        s.text
+            .chars()
+            .any(|c| c.is_alphabetic() && !c.is_ascii() && !matches!(c, '\u{00c0}'..='\u{024f}'))
+    })
+}
 impl Gemini {
     pub fn new(key: String) -> Result<Self, reqwest::Error> {
         Ok(Self {
@@ -88,13 +91,24 @@ impl Gemini {
         {
             return Err(Error::Provider);
         }
-        decode(
+        let segments = decode(
             response
                 .pointer("/candidates/0/content/parts/0/text")
                 .and_then(|v| v.as_str())
                 .ok_or(Error::Provider)?,
             length,
-        )
+        )?;
+        if needs_translation(&segments) {
+            let translator =
+                super::translation::Translator::new(self.client.clone(), self.key.clone());
+            return translator
+                .translate(vec![segments])
+                .await
+                .pop()
+                .filter(|items| !needs_translation(items))
+                .ok_or(Error::Provider);
+        }
+        Ok(segments)
     }
 }
 
@@ -114,7 +128,7 @@ mod tests {
                     &json!([{"start_ms":0,"end_ms":end,"text":text}]).to_string(),
                     500
                 )
-                .is_ok(),
+                .is_ok_and(|items| !needs_translation(&items)),
                 valid
             );
         }

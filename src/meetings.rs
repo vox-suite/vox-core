@@ -298,7 +298,7 @@ impl Meetings<'_> {
             || listing.title.trim().is_empty()
             || listing.title.chars().count() > 200
             || capture.summary.len() > 96_000
-            || capture.transcript.len() > 96_000
+            || capture.transcript.len() > 800_000
         {
             return Err(invalid());
         }

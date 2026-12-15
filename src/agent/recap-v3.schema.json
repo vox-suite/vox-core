@@ -1,0 +1,242 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "title",
+    "summary",
+    "performance",
+    "reactions",
+    "tips",
+    "actions"
+  ],
+  "properties": {
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80
+    },
+    "summary": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "text",
+          "paragraph",
+          "turns"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "context",
+              "decision",
+              "blocker",
+              "question"
+            ]
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          },
+          "paragraph": {
+            "type": "boolean"
+          },
+          "turns": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "maxItems": 4,
+            "minItems": 1
+          }
+        }
+      },
+      "maxItems": 32,
+      "minItems": 1
+    },
+    "performance": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "text",
+          "turn"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "strength",
+              "missed_opportunity"
+            ]
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 400
+          },
+          "turn": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "maxItems": 3
+    },
+    "reactions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "point",
+          "reply",
+          "reaction",
+          "turn",
+          "responses"
+        ],
+        "properties": {
+          "point": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 240
+          },
+          "reply": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 260
+          },
+          "reaction": {
+            "type": "string",
+            "enum": [
+              "agreed",
+              "agreed_with_conditions",
+              "disagreed",
+              "raised_concern",
+              "asked_for_clarification",
+              "defended",
+              "built_on",
+              "acknowledged",
+              "deferred",
+              "redirected",
+              "defended_own_position"
+            ]
+          },
+          "turn": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "responses": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "maxItems": 4,
+            "minItems": 1
+          }
+        }
+      },
+      "maxItems": 6
+    },
+    "tips": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "focus",
+          "suggestion",
+          "example",
+          "why",
+          "turn"
+        ],
+        "properties": {
+          "focus": {
+            "type": "string",
+            "enum": [
+              "clarity",
+              "conciseness",
+              "framing",
+              "evidence",
+              "listening",
+              "handling_pushback",
+              "decision_alignment",
+              "follow_through"
+            ]
+          },
+          "suggestion": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 240
+          },
+          "example": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 240
+          },
+          "why": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 240
+          },
+          "turn": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "maxItems": 3
+    },
+    "actions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "title",
+          "notes",
+          "basis",
+          "due_at",
+          "turn"
+        ],
+        "properties": {
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 180
+          },
+          "notes": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          },
+          "basis": {
+            "type": "string",
+            "enum": [
+              "self_commitment",
+              "named_assignment"
+            ]
+          },
+          "due_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "turn": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "maxItems": 20
+    }
+  }
+}

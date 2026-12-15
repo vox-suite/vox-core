@@ -4,7 +4,7 @@ use uuid::Uuid;
 
 use super::{ConnectionService, Result};
 
-pub const MAX_MEETING_CONTEXT_BYTES: usize = 96_000;
+pub const MAX_MEETING_CONTEXT_BYTES: usize = 800_000;
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

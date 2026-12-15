@@ -57,7 +57,7 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn is_echo(turn: &TranscriptSegment, segments: &[TranscriptSegment]) -> bool {
+pub(crate) fn is_echo(turn: &TranscriptSegment, segments: &[TranscriptSegment]) -> bool {
     let said = words(&turn.text);
     if said.is_empty() {
         return true;

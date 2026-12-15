@@ -1,4 +1,5 @@
 mod discovery;
+pub mod recap;
 mod tasks;
 use crate::connections::agent_identity::AgentIdentity;
 use std::{env, sync::Arc, time::Duration};
@@ -250,7 +251,14 @@ impl Agent {
             && let [call] = choice.message.tool_calls.as_slice()
         {
             if call.function.name == tasks::NAME {
-                return tasks::run(service, tenant, transcript, call).await;
+                return tasks::run(
+                    service,
+                    tenant,
+                    transcript,
+                    call,
+                    crate::tasks::SuggestionSource::Voice,
+                )
+                .await;
             }
             return self
                 .discover(service, tenant, transcript, call, "UTC", true)
@@ -661,7 +669,14 @@ Debrief schema:
                     capability: tasks::NAME,
                     from_agent: true,
                 });
-                return tasks::run(turn.service, turn.tenant, message, call).await;
+                return tasks::run(
+                    turn.service,
+                    turn.tenant,
+                    message,
+                    call,
+                    crate::tasks::SuggestionSource::Chat,
+                )
+                .await;
             }
             if call.function.name == discovery::NAME {
                 let turn = connectors.ok_or(AgentError::Denied)?;
