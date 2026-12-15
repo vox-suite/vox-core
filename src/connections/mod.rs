@@ -8,9 +8,9 @@ mod functions;
 pub mod meeting_access;
 mod oauth_link;
 mod page_checkpoint;
+pub mod playstation_history;
 pub(crate) mod playstation_import;
 pub mod playstation_login;
-pub mod playstation_history;
 mod spotify_history;
 mod sync;
 mod sync_history;
@@ -210,6 +210,9 @@ pub struct ConnectionService {
 }
 
 impl ConnectionService {
+    pub fn tasks(&self) -> crate::tasks::Tasks<'_> {
+        crate::tasks::Tasks::from_host(&self.storage)
+    }
     pub fn meetings(&self) -> crate::meetings::Meetings<'_> {
         crate::meetings::Meetings(&self.storage)
     }
@@ -518,24 +521,35 @@ pub(crate) fn connector_event(
     resource: &str,
     export: Option<&str>,
 ) -> Option<(&'static str, &'static str)> {
-    if module == crate::meetings::MODULE && resource == crate::meetings::RESOURCE
+    if module == crate::meetings::MODULE
+        && resource == crate::meetings::RESOURCE
         && export.is_none_or(|export| export == crate::meetings::ACTIVITY_EXPORT)
     {
         use vox_connections::ModuleFunction;
-        return Some((crate::meetings::MODULE, crate::meetings::EmitMeeting::FUNCTION.id));
+        return Some((
+            crate::meetings::MODULE,
+            crate::meetings::EmitMeeting::FUNCTION.id,
+        ));
     }
-    if module == playstation::MODULE && resource == playstation_import::RESOURCE
+    if module == playstation::MODULE
+        && resource == playstation_import::RESOURCE
         && export.is_none_or(|export| export == playstation_import::EXPORT)
     {
         use vox_connections::ModuleFunction;
-        return Some((playstation::MODULE, playstation_import::EmitGameplay::FUNCTION.id));
+        return Some((
+            playstation::MODULE,
+            playstation_import::EmitGameplay::FUNCTION.id,
+        ));
     }
     if module == playstation::MODULE
         && resource == playstation_history::RESOURCE
         && export.is_none_or(|export| export == playstation_history::EXPORT)
     {
         use vox_connections::ModuleFunction;
-        return Some((playstation::MODULE, playstation_history::EmitPlaytime::FUNCTION.id));
+        return Some((
+            playstation::MODULE,
+            playstation_history::EmitPlaytime::FUNCTION.id,
+        ));
     }
     let provider = Provider::for_module(module)?;
     provider

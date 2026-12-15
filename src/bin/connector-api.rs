@@ -29,6 +29,8 @@ mod activity_socket;
 #[cfg(test)]
 #[path = "connector-api/activity_test.rs"]
 mod activity_test;
+#[path = "connector-api/meeting_mcp.rs"]
+mod meeting_mcp;
 #[path = "connector-api/meeting_transcription.rs"]
 mod meeting_transcription;
 #[path = "connector-api/timeline_api.rs"]
@@ -301,6 +303,9 @@ async fn delete_module_link(
 
 #[derive(Deserialize)]
 struct ChatInput {
+    #[serde(default)]
+    meetings_only: bool,
+    timezone: Option<String>,
     message: String,
     activity_source: Option<Uuid>,
 }
@@ -308,6 +313,7 @@ struct ChatInput {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct VoiceTurn {
+    desktop_session: Option<Uuid>,
     #[serde(default)]
     identity: AgentIdentity,
     transcript: String,
@@ -405,13 +411,44 @@ async fn voice_reply(
         StatusCode::SERVICE_UNAVAILABLE,
         "agent_unavailable",
     ))?;
+    let scope = match turn.desktop_session {
+        Some(id) => state
+            .service
+            .active_desktop_owner(id)
+            .await?
+            .map(|tenant| (state.service.as_ref(), tenant)),
+        None => None,
+    };
     let reply = agent
-        .voice_reply(&turn.identity, &turn.history, &turn.transcript)
+        .scoped_voice_reply(&turn.identity, &turn.history, &turn.transcript, scope)
         .await
         .map_err(agent_error)?;
     Ok(Json(json!({"reply":reply})))
 }
 
+async fn list_tasks(
+    State(state): State<AppState>,
+    Tenant(t): Tenant,
+) -> Result<Json<Vec<vox_core::tasks::Task>>, ApiError> {
+    Ok(Json(state.service.tasks().list(t).await?))
+}
+async fn create_task(
+    State(state): State<AppState>,
+    Tenant(t): Tenant,
+    Json(c): Json<vox_core::tasks::Create>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state.service.tasks().create(t, c).await?;
+    Ok(Json(json!({"ok":true})))
+}
+async fn change_task(
+    State(state): State<AppState>,
+    Tenant(t): Tenant,
+    Path(id): Path<Uuid>,
+    Json(c): Json<vox_core::tasks::Change>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state.service.tasks().change(t, id, &c.state).await?;
+    Ok(Json(json!({"ok":true})))
+}
 async fn get_meeting_access(
     State(state): State<AppState>,
     Tenant(tenant): Tenant,
@@ -430,9 +467,9 @@ async fn set_meeting_access(
             "empty_meeting_access_update",
         ));
     }
-    Ok(Json(
-        state.service.set_meeting_access(tenant, access).await?,
-    ))
+    let access = state.service.set_meeting_access(tenant, access).await?;
+    state.service.schedule_meeting_index(tenant);
+    Ok(Json(access))
 }
 
 #[derive(Deserialize)]
@@ -494,6 +531,7 @@ async fn rename_meeting(
         .meetings()
         .rename(tenant, id, &input.title)
         .await?;
+    state.service.schedule_meeting_index(tenant);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -508,6 +546,7 @@ async fn save_meeting(
         .save(tenant, capture)
         .await
         .map_err(ConnectionError::from)?;
+    state.service.schedule_meeting_index(tenant);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -609,7 +648,12 @@ async fn agent_chat(
         StatusCode::SERVICE_UNAVAILABLE,
         "agent_unavailable",
     ))?;
-    let connectors = ConnectorTurn::new(&state.service, tenant, input.activity_source).await?;
+    let mut connectors = ConnectorTurn::new(&state.service, tenant, input.activity_source).await?;
+    connectors.meetings_only = input.meetings_only;
+    if let Some(zone) = input.timezone {
+        let day = state.service.meeting_local_day(&zone).await?;
+        connectors.set_clock(zone, day);
+    }
     let reply = agent
         .chat(
             &input.message,
@@ -621,7 +665,9 @@ async fn agent_chat(
         )
         .await
         .map_err(agent_error)?;
-    Ok(Json(json!({ "reply": reply })))
+    Ok(Json(
+        json!({ "reply": reply, "references": connectors.references() }),
+    ))
 }
 
 fn agent_error(err: AgentError) -> ApiError {
@@ -858,6 +904,7 @@ async fn no_store(mut response: Response) -> Response {
 fn app(state: AppState) -> Router {
     Router::new()
         .route("/health/ready", get(ready))
+        .route("/v1/mcp/meetings", post(meeting_mcp::handle))
         .route("/v1/connector-accounts", get(accounts))
         .route("/v1/connector-accounts/topology", get(topology))
         .route("/v1/connector-accounts/snapshot", get(connections_snapshot))
@@ -881,6 +928,11 @@ fn app(state: AppState) -> Router {
             get(get_identity).post(save_identity),
         )
         .route("/v1/connector-accounts/agent/chat", post(agent_chat))
+        .route(
+            "/v1/connector-accounts/tasks",
+            get(list_tasks).post(create_task),
+        )
+        .route("/v1/connector-accounts/tasks/{id}", post(change_task))
         .route(
             "/v1/connector-accounts/meetings/access",
             get(get_meeting_access).post(set_meeting_access),
@@ -1079,6 +1131,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let storage = connect_storage(&admin, &runtime).await?;
     vox_core::timeline::Timeline::initialize(&storage).await?;
     vox_core::meetings::Meetings::initialize(&storage).await?;
+    vox_core::tasks::Tasks::initialize(&storage).await?;
     vox_core::connections::playstation_history::initialize(&storage).await?;
     storage.provision(&github::manifest()).await?;
     storage.provision(&devrev::manifest()).await?;

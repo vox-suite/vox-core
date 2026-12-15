@@ -1,5 +1,6 @@
 //! Meetings data lives in the single Database module. Capture runs on Desktop.
 pub(crate) mod debrief;
+pub(crate) mod discovery;
 pub mod transcription;
 use chrono::{DateTime, Utc};
 use sea_orm::{ConnectionTrait, TransactionTrait};
@@ -114,7 +115,8 @@ pub(crate) fn project_activity(record: Record) -> Result<ActivityChange> {
     }))
 }
 
-static FUNCTIONS: [RegisteredFunction; 5] = [
+static FUNCTIONS: [RegisteredFunction; 6] = [
+    RegisteredFunction::new(&discovery::Search),
     RegisteredFunction::new(&ReadSummary),
     RegisteredFunction::new(&ReadTranscript),
     RegisteredFunction::new(&transcription::TranscribeTrack),
@@ -341,6 +343,11 @@ impl Meetings<'_> {
             )
             .await?;
         lock.commit().await.map_err(backend)?;
+        if !capture.meeting["analysis"].is_null() {
+            crate::tasks::Tasks::from_host(self.0)
+                .follow_up(tenant, &capture.meeting)
+                .await?;
+        }
         if saved.changed {
             self.0.activity.publish(
                 tenant,
@@ -780,6 +787,127 @@ mod tests {
                 .is_err()
         );
 
+        let voice = service.issue_desktop_voice(owner).await.unwrap();
+        assert_eq!(
+            service
+                .active_desktop_owner(voice.session_id)
+                .await
+                .unwrap(),
+            None
+        );
+        let redeemed = service
+            .redeem_desktop_voice(voice.ticket)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            service
+                .active_desktop_owner(redeemed.session_id)
+                .await
+                .unwrap(),
+            Some(owner)
+        );
+        assert!(
+            service
+                .redeem_desktop_voice(voice.ticket)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        service
+            .meetings()
+            .0
+            .admin
+            .execute(stmt(
+                "UPDATE public.voice_sessions SET status='ended' WHERE id=$1",
+                [redeemed.session_id.into()],
+            ))
+            .await
+            .unwrap();
+        assert!(
+            service
+                .active_desktop_owner(redeemed.session_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let search = crate::modules::spec(MODULE)
+            .unwrap()
+            .function::<discovery::Search>()
+            .unwrap();
+        let client = reqwest::Client::new();
+        let mut q = discovery::Query {
+            topic: "approved".into(),
+            source: None,
+            from: None,
+            until: None,
+        };
+        assert!(
+            search
+                .run(&service, stranger, &q, "UTC", &client)
+                .await
+                .is_err()
+        );
+        let hits = search
+            .run(&service, owner, &q, "UTC", &client)
+            .await
+            .unwrap();
+        assert_eq!(hits[0].reference.meeting_id, id);
+        assert!(
+            hits.iter()
+                .all(|h| h.reference.projection == "summary" && !h.text.contains("Private"))
+        );
+        q.from = chrono::NaiveDate::from_ymd_opt(2025, 1, 1);
+        assert!(
+            search
+                .run(&service, owner, &q, "UTC", &client)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        q.from = None;
+        q.source = Some("Slack".into());
+        assert!(
+            search
+                .run(&service, owner, &q, "UTC", &client)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        q.source = None;
+        service
+            .set_meeting_access(
+                owner,
+                MeetingAccessUpdate {
+                    summary: Some(false),
+                    transcript: Some(true),
+                },
+            )
+            .await
+            .unwrap();
+        q.topic = "private".into();
+        let hits = search
+            .run(&service, owner, &q, "UTC", &client)
+            .await
+            .unwrap();
+        assert!(hits.iter().all(|h| h.reference.projection == "transcript"));
+        assert!(hits[0].text.contains("Private"));
+        service
+            .set_meeting_access(
+                owner,
+                MeetingAccessUpdate {
+                    summary: None,
+                    transcript: Some(false),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            search
+                .run(&service, owner, &q, "UTC", &client)
+                .await
+                .is_err()
+        );
         let meetings = service.meetings();
         let scope = meetings.scope(owner).await.unwrap();
         meetings.0.revoke(owner, scope.instance_id()).await.unwrap();

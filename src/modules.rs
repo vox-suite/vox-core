@@ -100,6 +100,7 @@ static CATALOG: LazyLock<Vec<ModuleSpec>> = LazyLock::new(|| {
         ),
         timeline,
         crate::meetings::spec(),
+        crate::tasks::spec(),
     ];
     specs.extend(Provider::ALL.map(Provider::module_spec));
     let mut module_ids = HashSet::new();
@@ -163,15 +164,25 @@ pub fn module_catalog(
                     use vox_connections::{FunctionOperation, ModuleFunction};
                     if providers[provider.module()] != true {
                         value["setup"] = Value::Null;
-                        functions.retain(|function| matches!(
-                            function.operation, FunctionOperation::Import | FunctionOperation::Emit
-                        ) && function.resource == Some(crate::connections::playstation_import::RESOURCE));
+                        functions.retain(|function| {
+                            matches!(
+                                function.operation,
+                                FunctionOperation::Import | FunctionOperation::Emit
+                            ) && function.resource
+                                == Some(crate::connections::playstation_import::RESOURCE)
+                        });
                     }
-                    if let Some(emit) = functions.iter_mut().find(|f| f.id == EmitGameplay::FUNCTION.id) {
+                    if let Some(emit) = functions
+                        .iter_mut()
+                        .find(|f| f.id == EmitGameplay::FUNCTION.id)
+                    {
                         emit.event_export = Some(EXPORT);
                     }
                     use crate::connections::playstation_history::{self, EmitPlaytime};
-                    if let Some(emit) = functions.iter_mut().find(|f| f.id == EmitPlaytime::FUNCTION.id) {
+                    if let Some(emit) = functions
+                        .iter_mut()
+                        .find(|f| f.id == EmitPlaytime::FUNCTION.id)
+                    {
                         emit.event_export = Some(playstation_history::EXPORT);
                     }
                 }
@@ -179,6 +190,8 @@ pub fn module_catalog(
             } else if spec.id == crate::timeline::MODULE {
                 edges.push(TopologyEdge::module_functions(crate::timeline::MODULE));
                 crate::timeline::capabilities()
+            } else if spec.id == crate::tasks::MODULE {
+                serde_json::json!(spec.functions)
             } else if spec.id == crate::meetings::MODULE {
                 use vox_connections::ModuleFunction;
                 let mut functions = serde_json::to_value(spec.functions)

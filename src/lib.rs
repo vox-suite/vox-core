@@ -8,6 +8,7 @@ pub mod modules;
 pub mod policy;
 mod provisioning;
 mod records;
+pub mod tasks;
 pub mod timeline;
 
 use sea_orm::{

@@ -37,6 +37,10 @@ impl MeetingAccess {
 }
 
 impl ConnectionService {
+    pub async fn meeting_local_day(&self, zone: &str) -> Result<String> {
+        let row=self.storage.admin.query_one(crate::stmt("SELECT (now() AT TIME ZONE name)::date::text AS day FROM pg_timezone_names WHERE name=$1",[zone.to_owned().into()])).await.map_err(crate::backend)?.ok_or_else(||vox_connections::StorageError::Invalid("invalid timezone".into()))?;
+        Ok(crate::column(&row, "day")?)
+    }
     pub async fn meeting_access(&self, tenant: Uuid) -> Result<MeetingAccess> {
         let row = self
             .storage

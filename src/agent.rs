@@ -1,3 +1,5 @@
+mod discovery;
+mod tasks;
 use crate::connections::agent_identity::AgentIdentity;
 use std::{env, sync::Arc, time::Duration};
 
@@ -64,6 +66,10 @@ pub struct Agent {
 }
 
 pub struct ConnectorTurn<'a> {
+    pub meetings_only: bool,
+    zone: String,
+    local_day: String,
+    references: std::sync::Mutex<Vec<crate::meetings::discovery::Reference>>,
     service: &'a Arc<ConnectionService>,
     tenant: Uuid,
     tools: Vec<(Provider, ConnectorFunction, Option<Uuid>)>,
@@ -71,6 +77,16 @@ pub struct ConnectorTurn<'a> {
 }
 
 impl<'a> ConnectorTurn<'a> {
+    pub fn set_clock(&mut self, zone: String, day: String) {
+        self.zone = zone;
+        self.local_day = day;
+    }
+    pub fn references(&self) -> Value {
+        self.references
+            .lock()
+            .map(|refs| json!(*refs))
+            .unwrap_or_else(|_| json!([]))
+    }
     pub async fn new(
         service: &'a Arc<ConnectionService>,
         tenant: Uuid,
@@ -121,6 +137,10 @@ impl<'a> ConnectorTurn<'a> {
             })
             .collect();
         Ok(Self {
+            meetings_only: false,
+            zone: "UTC".into(),
+            local_day: Utc::now().date_naive().to_string(),
+            references: Default::default(),
             identity: service.agent_identity(tenant).await?,
             service,
             tenant,
@@ -181,6 +201,16 @@ impl Agent {
         history: &[VoiceExchange],
         transcript: &str,
     ) -> Result<String, AgentError> {
+        self.scoped_voice_reply(identity, history, transcript, None)
+            .await
+    }
+    pub async fn scoped_voice_reply(
+        &self,
+        identity: &AgentIdentity,
+        history: &[VoiceExchange],
+        transcript: &str,
+        scope: Option<(&ConnectionService, Uuid)>,
+    ) -> Result<String, AgentError> {
         authorize_dispatch(&Rule::agent_dispatch())?;
         let valid = |text: &str| !text.trim().is_empty() && text.len() <= MAX_MESSAGE_BYTES;
         if !identity.valid()
@@ -201,10 +231,32 @@ impl Agent {
             messages.push(json!({"role":"assistant", "content":pair.assistant}));
         }
         messages.push(json!({"role":"user", "content":transcript}));
-        let result = self.complete(&messages, &[], 1024, false).await?;
+        let mut tools = vec![];
+        if scope.is_some() {
+            messages[0]["content"] = json!(format!(
+                "{} Keep spoken replies brief. {} Only manage tasks when asked.",
+                identity.instruction(),
+                discovery::instruction(&Utc::now().date_naive().to_string())
+            ));
+            tools.push(discovery::schema());
+            tools.push(tasks::schema());
+        }
+        let result = self.complete(&messages, &tools, 1024, false).await?;
         let [choice] = result.choices.as_slice() else {
             return Err(AgentError::Upstream);
         };
+        if let Some((service, tenant)) = scope
+            && choice.finish_reason == "tool_calls"
+            && let [call] = choice.message.tool_calls.as_slice()
+        {
+            if call.function.name == tasks::NAME {
+                return tasks::run(service, tenant, transcript, call).await;
+            }
+            return self
+                .discover(service, tenant, transcript, call, "UTC", true)
+                .await
+                .map(|(reply, _)| reply);
+        }
         if choice.finish_reason != "stop" || !choice.message.tool_calls.is_empty() {
             return Err(AgentError::Upstream);
         }
@@ -537,10 +589,10 @@ Debrief schema:
     ) -> Result<String, AgentError> {
         let mut messages = Vec::new();
         if let Some(turn) = connectors {
-            messages.push(json!({"role":"system","content":turn.identity.instruction()}));
+            messages.push(json!({"role":"system","content":format!("{} {}",turn.identity.instruction(),discovery::instruction(&turn.local_day))}));
         }
         messages.push(json!({"role": "user", "content": message}));
-        let tools: Vec<_> = TOOLS
+        let mut tools: Vec<_> = TOOLS
             .iter()
             .map(|tool| tool_schema(tool.name, tool.description, false))
             .chain(
@@ -556,6 +608,20 @@ Debrief schema:
                     }),
             )
             .collect();
+        let meetings_only = connectors.is_some_and(|turn| turn.meetings_only);
+        if meetings_only {
+            tools.clear();
+            messages[0]["content"] = json!(format!(
+                "{} This is the meeting library. Always call search_meetings even for a terse topic, date or follow-up. Do not answer directly.",
+                messages[0]["content"].as_str().unwrap_or_default()
+            ));
+        }
+        if connectors.is_some() {
+            if !meetings_only {
+                tools.push(tasks::schema());
+            }
+            tools.push(discovery::schema());
+        }
         trace(AgentTrace::Discover);
         for round in 0..=MAX_TOOL_ROUNDS {
             let response = self.complete(&messages, &tools, 1024, false).await?;
@@ -563,6 +629,14 @@ Debrief schema:
                 return Err(AgentError::Upstream);
             };
             let assistant = &choice.message;
+            if meetings_only
+                && assistant
+                    .tool_calls
+                    .first()
+                    .is_none_or(|c| c.function.name != discovery::NAME)
+            {
+                return Ok("Try asking about a meeting topic, date or decision.".into());
+            }
             if choice.finish_reason == "stop" && assistant.tool_calls.is_empty() {
                 return assistant
                     .content
@@ -579,6 +653,28 @@ Debrief schema:
             }
             if round == MAX_TOOL_ROUNDS {
                 return Err(AgentError::ToolLimit);
+            }
+            if !meetings_only && round == 0 && call.function.name == tasks::NAME {
+                let turn = connectors.ok_or(AgentError::Denied)?;
+                trace(AgentTrace::Invoke {
+                    module: crate::tasks::MODULE,
+                    capability: tasks::NAME,
+                    from_agent: true,
+                });
+                return tasks::run(turn.service, turn.tenant, message, call).await;
+            }
+            if call.function.name == discovery::NAME {
+                let turn = connectors.ok_or(AgentError::Denied)?;
+                trace(AgentTrace::Invoke {
+                    module: crate::meetings::MODULE,
+                    capability: discovery::NAME,
+                    from_agent: true,
+                });
+                let (answer, refs) = self
+                    .discover(turn.service, turn.tenant, message, call, &turn.zone, false)
+                    .await?;
+                *turn.references.lock().map_err(|_| AgentError::Upstream)? = refs;
+                return Ok(answer);
             }
             let output = match dispatch_tool(rule, call, connectors, &mut trace).await? {
                 ToolReply::Model(output) => output,

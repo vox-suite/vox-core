@@ -23,6 +23,12 @@ fn ticket_hash(ticket: Uuid) -> String {
 }
 
 impl ConnectionService {
+    pub async fn active_desktop_owner(&self, id: Uuid) -> Result<Option<Uuid>> {
+        let row=self.storage.admin.query_one(crate::stmt("SELECT o.tenant_id FROM vox_connectors.desktop_voice_owners o
+          JOIN public.voice_sessions s ON s.id=o.session_id WHERE s.id=$1 AND s.channel='desktop' AND s.status='active'
+          AND s.ended_at IS NULL AND s.started_at>now()-interval '12 hours'",[id.into()])).await.map_err(crate::backend)?;
+        Ok(row.map(|r| crate::column(&r, "tenant_id")).transpose()?)
+    }
     pub async fn issue_desktop_voice(&self, tenant: Uuid) -> Result<VoiceTicket> {
         let session_id = Uuid::new_v4();
         let ticket = Uuid::new_v4();
@@ -47,6 +53,10 @@ impl ConnectionService {
              ), started AS (
                 INSERT INTO public.voice_sessions (id, channel, status, started_at)
                 SELECT session_id, 'desktop', 'active', now() FROM claimed RETURNING id
+             ), owned AS (
+                INSERT INTO vox_connectors.desktop_voice_owners(session_id,tenant_id)
+                SELECT started.id,claimed.tenant_id FROM started JOIN claimed ON started.id=claimed.session_id
+                JOIN auth.users account ON account.id=claimed.tenant_id
              )
              SELECT claimed.session_id, identity.identity FROM claimed JOIN started ON started.id = claimed.session_id
              LEFT JOIN vox_connectors.agent_identities identity ON identity.tenant_id = claimed.tenant_id",

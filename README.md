@@ -151,3 +151,13 @@ voice webhook to the Bridge origin plus `/twilio/voice`. The Bridge proxy must
 forward WebSocket upgrades on `/twilio/media`. Keep Postgres off the public
 network. Provider callbacks need their registered HTTPS URLs before enabling
 their credentials.
+
+### Meeting discovery and tasks
+
+In Desktop, enable recap or transcript access separately in Meetings under Connections. Ask Vox in English or Hinglish. For example, ask “How did our launch decision change across meetings?” or “Kaun se blockers baar baar aaye?” Comparisons need references from two different meetings.
+
+Core also serves read-only MCP over Streamable HTTP at `https://api.callvox.in/v1/mcp/meetings`. A trusted client must supply a current Vox bearer token. This is a full account credential, so keep it private. The endpoint only exposes `search_meetings` (topic, optional source, from, until and timezone) and `ask_meetings` (question and optional timezone). Both follow the same sharing settings. No external client is enabled automatically.
+
+To evaluate production retrieval, set VOX_ACCESS_TOKEN in a private environment and run `python3 scripts/evaluate_meetings.py < cases.json`. Use a local JSON array like `[{"arguments":{"topic":"launch"},"expected":["<meeting UUID>"]}]`. It reports hit rates, recall and end-to-end retrieval latency. Use independently labeled cases to assess relevance. Keep personal fixtures out of git.
+
+Tasks accepts manual entries and suggestions from Vox. Saving a fresh recap suggests evidence-backed commitments assigned to you. Missing deadlines default to seven days after the meeting start. Unconfirmed suggestions expire at the deadline, including while Desktop is closed. Confirm in Tasks or tell Vox “Confirm send proposal” using a unique title. The agent needs recap access to see meeting tasks. Confirmed tasks stay open until completed.
