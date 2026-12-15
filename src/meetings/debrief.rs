@@ -68,6 +68,7 @@ pub(crate) fn is_echo(turn: &TranscriptSegment, segments: &[TranscriptSegment]) 
         }
         let playback = words(&other.text);
         said == playback
+            || near_playback(&said, &playback)
             || (said.len() >= 4 && playback.windows(said.len()).any(|window| window == said))
             || (playback.len() >= 4
                 && said
@@ -122,4 +123,52 @@ pub(crate) fn overview(debrief: &Value, ownership: &Value) -> Vec<Value> {
     }
     overview.truncate(8);
     overview
+}
+
+// Small ASR differences ("I'll" / "I", trailing filler) should not turn
+// another participant's sentence into a personal commitment. This affects
+// attribution only. Never erase speech based on a fuzzy match.
+fn near_playback(mic: &[String], system: &[String]) -> bool {
+    if mic.len() < 6 || system.len() < 5 {
+        return false;
+    }
+    // Bound comparison work even for malformed, very long turns.
+    if mic.len() > 160 || system.len() > 160 {
+        return false;
+    }
+    if mic.len() == system.len() + 1 {
+        // A single dropped token anywhere in an otherwise identical utterance.
+        let prefix = mic.iter().zip(system).take_while(|(a, b)| a == b).count();
+        if mic[prefix + 1..] == system[prefix..] {
+            return true;
+        }
+    }
+    let mut previous = vec![0usize; system.len() + 1];
+    let mut best = 0;
+    for word in mic {
+        for j in (0..system.len()).rev() {
+            previous[j + 1] = if &system[j] == word {
+                previous[j] + 1
+            } else {
+                0
+            };
+            best = best.max(previous[j + 1]);
+        }
+    }
+    best >= 5 && best * 10 >= mic.len() * 7
+}
+#[test]
+fn echo_tolerates_trailing_filler_and_contractions() {
+    assert!(near_playback(
+        &words("I'll talk to him once ek baar"),
+        &words("okay I'll talk to him once and then decide")
+    ));
+    assert!(near_playback(
+        &words("main team ko jab bhi call to I'll let you know"),
+        &words("Main team ko jab bhi call to I let you know")
+    ));
+    assert!(!near_playback(
+        &words("I'll ask the team to review the design"),
+        &words("I'll ask the team to schedule the call")
+    ));
 }
