@@ -174,17 +174,40 @@ impl<'a> Tasks<'a> {
     }
     pub async fn list(&self, tenant: Uuid) -> Result<Vec<Task>> {
         let scope = self.scope(tenant).await?;
-        let (tx, table) = scope.read_resource(RESOURCE).await?;
-        let rows=tx.query_all(stmt(format!("SELECT id,f_title,f_state,f_due,f_origin,f_meeting,f_estimate FROM {table} WHERE tenant_id=$1 AND instance_id=$2 AND deleted_at IS NULL ORDER BY f_due,id"),[tenant.into(),scope.instance_id().into()])).await.map_err(backend)?;
-        tx.commit().await.map_err(backend)?;
+        Self::list_scoped(&scope).await
+    }
+
+    async fn list_scoped(scope: &ScopedStorage) -> Result<Vec<Task>> {
+        let spec = crate::modules::spec(MODULE).ok_or(StorageError::NotFound)?;
+        if scope.module != MODULE
+            || !spec
+                .storage
+                .iter()
+                .any(|grant| grant.resource == RESOURCE && grant.read)
+        {
+            return Err(StorageError::Denied);
+        }
+        let rows = scope
+            .db
+            .query_all(stmt(
+                "SELECT * FROM vox_storage.list_tasks($1, $2, $3)",
+                [
+                    scope.tenant.into(),
+                    scope.instance_id().into(),
+                    scope.generation.into(),
+                ],
+            ))
+            .await
+            .map_err(backend)?;
         let now = Utc::now();
         rows.iter()
             .map(|r| {
+                let id = column::<Option<Uuid>>(r, "id")?.ok_or(StorageError::Denied)?;
                 let due = column(r, "f_due")?;
                 Ok(Task {
                     schema_version: 2,
                     assignee: "me",
-                    id: column(r, "id")?,
+                    id,
                     title: column(r, "f_title")?,
                     state: effective(&column::<String>(r, "f_state")?, due, now).into(),
                     due,
@@ -434,5 +457,61 @@ mod tests {
                 .iter()
                 .any(|t| t.state == "suggested" && t.origin == "meeting_unassigned")
         );
+    }
+    #[tokio::test]
+    #[ignore = "isolated Postgres"]
+    async fn task_list_checks_live_grants_and_account_scope() {
+        let db = StorageHost::connect(
+            &std::env::var("VOX_TEST_ADMIN_URL").unwrap(),
+            &std::env::var("VOX_TEST_RUNTIME_URL").unwrap(),
+        )
+        .await
+        .unwrap();
+        Tasks::initialize(&db).await.unwrap();
+        let tasks = Tasks(&db);
+        let owner = Uuid::new_v4();
+        let scope = tasks.scope(owner).await.unwrap();
+        assert!(tasks.list(owner).await.unwrap().is_empty());
+        let now = Utc::now();
+        for days in [3, 1] {
+            tasks
+                .create(
+                    owner,
+                    Create {
+                        title: format!("Day {days}"),
+                        due: now + Duration::days(days),
+                        request_id: Uuid::new_v4(),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let rows = tasks.list(owner).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].title, "Day 1");
+        assert!(tasks.list(Uuid::new_v4()).await.unwrap().is_empty());
+        db.revoke(owner, scope.instance_id()).await.unwrap();
+        assert!(matches!(
+            Tasks::list_scoped(&scope).await,
+            Err(StorageError::Denied)
+        ));
+
+        let write_only = Uuid::new_v4();
+        db.grant(
+            write_only,
+            MODULE,
+            &[crate::Grant {
+                resource: RESOURCE.into(),
+                read: false,
+                write: true,
+                delete: false,
+            }],
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            tasks.list(write_only).await,
+            Err(StorageError::Denied)
+        ));
     }
 }
