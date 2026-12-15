@@ -1,14 +1,39 @@
-# Vox Core storage
+# Vox Core
 
-Vox Core provisions typed resource tables in Supabase Postgres. Modules use the storage contract from a pinned Vox Connections commit. Core uses SeaORM for transactions and change records and SeaQuery for queries over connector-defined tables.
+Core is the backend behind Vox conversations, saved meetings, Connections, and Timeline. It authenticates requests, runs allowed assistant actions, syncs linked accounts, and stores meeting and activity records in tenant-scoped Postgres storage. Desktop uses its HTTP API, while [Bridge](https://github.com/vox-suite/vox-bridge) hands live voice turns to Core.
 
-## Build
+## Get started from source
 
-Run `cargo check --locked`. Cargo fetches Vox Connections from GitHub. See the [rewrite inventory](docs/storage-rewrite-status.md) for the current scope across Core, Connections, and Bridge.
+Use the Rust toolchain listed in the [Oracle workflow](.github/workflows/oracle.yml). From this checkout, run:
 
-## Spotify and PlayStation accounts
+```sh
+cargo check --locked
+cargo test --locked --lib --bin connector-api
+```
 
-Apply the Supabase migrations as the database owner. Run `cargo run --locked --bin connector-api` with the configuration below.
+The commands above check Core without a live tenant or provider account. For an isolated integration run, put checkouts of [Bridge](https://github.com/vox-suite/vox-bridge) and [Shared](https://github.com/vox-suite/vox-shared) beside Core at the revisions pinned in the [Oracle workflow](.github/workflows/oracle.yml). With Docker and Docker Compose running, execute from Core:
+
+```sh
+bundle_dir=$(mktemp -d)
+bash deploy/build.sh ../vox-bridge ../vox-shared "$bundle_dir"
+bash deploy/verify.sh "$bundle_dir"
+```
+
+This builds Core and Bridge and verifies them with Supabase Postgres and authentication fixtures. The default bundle target is Linux ARM64. Set `VOX_RELEASE_PLATFORM=linux/amd64` on the build command for an x86-64 Docker host.
+
+To run an API that Desktop can sign in to, use a development Supabase project, apply the [database migrations](supabase/migrations), and configure the owner and runtime roles described in [Storage boundary](#storage-boundary). Export the settings below, then start the API and check readiness:
+
+```sh
+cargo run --locked --bin connector-api
+```
+
+```sh
+curl --fail --silent --show-error http://127.0.0.1:8787/health/ready
+```
+
+## API and connector configuration
+
+Set the storage, Supabase Auth, and connector encryption settings to start the API. Add provider settings for the accounts you want to use.
 
 | Environment | Value |
 | --- | --- |
@@ -16,7 +41,7 @@ Apply the Supabase migrations as the database owner. Run `cargo run --locked --b
 | `VOX_CONNECTOR_KEY` | A stable random 32-byte key encoded as 64 hex characters |
 | `VOX_SUPABASE_URL`, `VOX_SUPABASE_ANON_KEY` | The Supabase Auth project used by Desktop |
 | `SPOTIFY_CLIENT_ID`, `SPOTIFY_REDIRECT_URI` | Spotify application client ID and exact registered callback URL. Production uses `https://api.callvox.in/v1/connectors/spotify/callback`. The `/v1/connector-accounts/spotify/callback` path also works for existing configurations. |
-| `PSN_CLIENT_ID`, `PSN_CLIENT_SECRET`, `PSN_REDIRECT_URI` | Authorized Sony client credentials and redirect URI |
+| `PSN_CLIENT_ID`, `PSN_CLIENT_SECRET`, `PSN_REDIRECT_URI` | Optional Sony client override. Without it Core uses the PlayStation browser sign-in flow. |
 | `VOX_CONNECTOR_BIND` | Listen address, defaults to `127.0.0.1:8787` |
 
 Set Desktop's `VOX_CONNECTOR_API_URL` to this server, or route `/v1/connector-accounts` and its subpaths to it at Desktop's existing Core origin. Spotify redirects to the connector server. Desktop polls the authenticated setup and account status. Core verifies the Supabase session, resolves the tenant, and isolates each account's sync. Manual sync results and timestamps persist in Postgres.
@@ -29,7 +54,7 @@ See [the module architecture](docs/module-architecture.md) for connector registr
 
 Desktop reads the authenticated `GET /v1/connector-accounts/topology` endpoint for effective permission edges. The response labels this slice as partial while other Vox runtimes move onto the shared policy. Spotify's playback handle has read and write permissions. Deleting a record requires a separate grant.
 
-Set `VOX_AGENT_MODEL` and the server-side `OPENAI_API_KEY` to enable the Vox Agent text entry point and its Orchestrator edge. Agent discovers the connector functions permitted by the saved contract. Selecting a GitHub account enables its activity projection. Selecting Spotify enables a date-range query whose results Core displays directly.
+Set `VOX_AGENT_MODEL` and its server-side provider key (`GEMINI_API_KEY` for Gemini or `OPENAI_API_KEY` for OpenAI) to enable the Vox Agent text entry point and its Orchestrator edge. Agent discovers the connector functions permitted by the saved contract. Selecting a GitHub account enables its activity projection. Selecting Spotify enables a date-range query whose results Core displays directly.
 
 ## Calendar, Gmail, and DevRev accounts
 
@@ -39,8 +64,7 @@ request their scopes separately. Google may require consent screen approval
 for the account and scope.
 
 DevRev uses a per-user personal access token entered in Desktop and encrypted
-by Core. Vox reads assigned work only and stores its identifier, type, and
-timestamps. The connector does not create or update work. Replace the token
+by Core. The connector reads work created by and assigned to the linked user. It does not create or update work. Replace the token
 in Desktop when it expires.
 
 ## GitHub, Steam, and YouTube
@@ -71,7 +95,7 @@ transaction commits. Re-importing unchanged records does not emit a write event.
 
 Apply the migration using the database owner, then give a separate backend login membership in the `vox_storage_runtime` role. Use direct or session-mode Postgres connections. Keep both database credentials in Core. Connector code receives only a scoped Rust storage handle.
 
-A manifest declares the resource fields and their version. Provision it through trusted host code before issuing grants. The host derives the tenant and instance scope for every operation. Additive upgrades can add optional nullable fields. Writes commit the record, retry receipt where applicable, and change reference together. The outbox dispatcher and retention policy belong to a later phase.
+A manifest declares the resource fields and their version. Provision it through trusted host code before issuing grants. The host derives the tenant and instance scope for every operation. Additive upgrades can add optional nullable fields. Writes commit the record, retry receipt where applicable, and change reference together. Core dispatches committed changes through module links to downstream consumers such as Timeline.
 
 Integers and exact decimals use strings in the JSON contract. Decimals are limited to the precision supported by Rust Decimal. PostgreSQL timestamps have microsecond precision, so inputs with smaller nonzero fractions are rejected. A delete keeps a tombstone and reserves the provider key.
 
