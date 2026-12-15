@@ -42,6 +42,12 @@ fn provider_schema(long: bool) -> Value {
     schema
 }
 fn committed(text: &str) -> bool {
+    // A turn may include both a commitment and a separate question.
+    text.split_inclusive(['.', '!', '?', '।'])
+        .any(committed_sentence)
+}
+
+fn committed_sentence(text: &str) -> bool {
     let s = format!(
         " {} ",
         text.to_lowercase()
@@ -309,12 +315,17 @@ mod tests {
             "I'll send the draft.",
             "main kal karunga",
             "I will take this",
+            "I will send the checklist. Who can approve it?",
+            "Kaun approve karega? Main kal bhej dunga.",
         ] {
             assert!(committed(yes))
         }
         for no in [
             "We should fix this",
             "Can I send it?",
+            "I will send the checklist? Please confirm.",
+            "Main kal kar doon? Theek hai.",
+            "I will not send it. Who can help?",
             "I will not do that",
             "main kal nahi karunga",
             "Okay",
