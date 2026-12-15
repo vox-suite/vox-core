@@ -28,16 +28,25 @@ where
             guard,
         ));
     }
-    use crate::connections::{Provider, playstation_import};
+    use crate::connections::{Provider, playstation_history, playstation_import};
     let spec = modules::spec(module).ok_or(StorageError::NotFound)?;
-    if module == Provider::PlayStation.module()
-        && export.id == playstation_import::EXPORT
-        && export.resource == playstation_import::RESOURCE
-    {
-        spec.function::<playstation_import::EmitGameplay>()?;
+    if module == Provider::PlayStation.module() {
+        match (export.id, export.resource.as_str()) {
+            (playstation_import::EXPORT, playstation_import::RESOURCE) => {
+                spec.function::<playstation_import::EmitGameplay>()?;
+            }
+            (playstation_history::EXPORT, playstation_history::RESOURCE) => {
+                spec.function::<playstation_history::EmitPlaytime>()?;
+            }
+            _ => return spec.activity_function(export)?.invoke(export, read).await,
+        }
         let (record, guard) = read().await?;
         let projection = record.and_then(|record| {
-            let data = export.project(&record.data)?;
+            let mut data = export.project(&record.data)?;
+            if export.id == playstation_history::EXPORT {
+                let seconds: i64 = data.get("duration_seconds")?.as_str()?.parse().ok()?;
+                data.insert("duration_seconds".into(), seconds.into());
+            }
             Some(ActivityChange::Upsert(vox_connections::ProjectedRecord {
                 receipt: record.receipt,
                 data,

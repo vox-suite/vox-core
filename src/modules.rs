@@ -170,6 +170,10 @@ pub fn module_catalog(
                     if let Some(emit) = functions.iter_mut().find(|f| f.id == EmitGameplay::FUNCTION.id) {
                         emit.event_export = Some(EXPORT);
                     }
+                    use crate::connections::playstation_history::{self, EmitPlaytime};
+                    if let Some(emit) = functions.iter_mut().find(|f| f.id == EmitPlaytime::FUNCTION.id) {
+                        emit.event_export = Some(playstation_history::EXPORT);
+                    }
                 }
                 serde_json::to_value(functions).expect("connector functions are serializable")
             } else if spec.id == crate::timeline::MODULE {

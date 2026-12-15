@@ -144,6 +144,7 @@ pub struct UpdateEvent {
     pub occurred_at: Option<DateTime<Utc>>,
     #[serde(default, deserialize_with = "present")]
     pub ended_at: Option<Option<DateTime<Utc>>>,
+    pub content_fields: Option<serde_json::Map<String, Value>>,
 }
 
 fn present<'de, D, T>(deserializer: D) -> std::result::Result<Option<Option<T>>, D::Error>
@@ -536,6 +537,24 @@ impl<'a> Timeline<'a> {
         }
         if let Some(end) = input.ended_at {
             record.data.insert("ended_at".into(), json!(end));
+        }
+        if let Some(fields) = input.content_fields {
+            let current = record.data.get("content_json").and_then(Value::as_str)
+                .ok_or(StorageError::Backend)?;
+            let mut content: serde_json::Map<String, Value> =
+                serde_json::from_str(current).map_err(|_| StorageError::Backend)?;
+            for (name, value) in fields {
+                if value.is_null() {
+                    content.remove(&name);
+                } else {
+                    content.insert(name, value);
+                }
+            }
+            let encoded = Value::Object(content).to_string();
+            if encoded.len() > 32_768 {
+                return Err(invalid("Timeline content must be a bounded object"));
+            }
+            record.data.insert("content_json".into(), encoded.into());
         }
         checked_times(
             stored_time(&record.data, "occurred_at")?.ok_or(StorageError::Backend)?,

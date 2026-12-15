@@ -57,7 +57,7 @@ def verify(core, bridge, test_fixtures):
         assert accounts == {
             "accounts": [],
             "providers": {
-                "spotify": True, "playstation": False, "google_calendar": True,
+                "spotify": True, "playstation": True, "google_calendar": True,
                 "gmail": True, "devrev": True, "github": True, "steam": True,
                 "youtube": True,
             },

@@ -46,9 +46,12 @@ impl ConnectionService {
                     .await?
             }
             Provider::PlayStation => {
-                spec.function::<playstation::SyncGames>()?
+                let report = spec
+                    .function::<playstation::SyncGames>()?
                     .invoke(self.playstation()?, &store, id, token, &pages)
-                    .await?
+                    .await?;
+                super::playstation_history::capture(&store).await?;
+                report
             }
             Provider::GoogleCalendar => {
                 spec.function::<google::SyncCalendar>()?

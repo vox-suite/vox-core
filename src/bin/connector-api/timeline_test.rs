@@ -246,4 +246,40 @@ async fn timeline_projection_depends_on_a_live_owned_export_link() {
             .iter()
             .any(|edge| edge["id"] == link_id)
     );
+
+    let manual = read(
+        post(
+            "/timeline/events",
+            "writer",
+            json!({
+                "title":"Manual entry", "occurred_at":"2025-01-02T04:30:00Z",
+                "content":{"severity":"Medium","remove_me":true,"keep_me":"original"}
+            }),
+        )
+        .send()
+        .await
+        .unwrap(),
+    )
+    .await;
+    let manual_id = manual["event"]["id"].as_str().unwrap();
+    let patch = |who: &str| {
+        client.patch(format!("{base}/timeline/events/{manual_id}"))
+        .bearer_auth(who)
+        .json(&json!({"content_fields":{"severity":"High","remove_me":null,"needs_response":false}}))
+    };
+    assert_eq!(
+        patch("observer").send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        patch("writer").send().await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    let records = read(entries("writer").send().await.unwrap()).await;
+    assert_eq!(
+        records["events"][0]["event"]["content"],
+        json!({
+            "severity":"High","keep_me":"original","needs_response":false
+        })
+    );
 }

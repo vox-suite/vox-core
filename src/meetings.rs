@@ -1,4 +1,5 @@
 //! Meetings data lives in the single Database module. Capture runs on Desktop.
+pub(crate) mod debrief;
 pub mod transcription;
 use chrono::{DateTime, Utc};
 use sea_orm::{ConnectionTrait, TransactionTrait};

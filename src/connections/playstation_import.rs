@@ -57,6 +57,7 @@ static FUNCTIONS: LazyLock<Vec<RegisteredFunction>> = LazyLock::new(|| {
     functions.extend([
         RegisteredFunction::new(&ImportGameplay),
         RegisteredFunction::new(&EmitGameplay),
+        RegisteredFunction::new(&super::playstation_history::EmitPlaytime),
     ]);
     functions
 });
@@ -109,6 +110,7 @@ pub(super) fn spec() -> ModuleSpec {
             timestamp: "started_at",
         }),
     });
+    super::playstation_history::declare(&mut spec);
     spec
 }
 
@@ -208,8 +210,113 @@ mod tests {
     use crate::{
         StorageHost,
         connections::{ConnectionService, Provider},
+        module_links::LinkRequest,
         timeline::{Query, Timeline},
     };
+
+    #[tokio::test]
+    #[ignore = "requires the isolated database created by deploy/verify.sh"]
+    async fn synced_playstation_games_preserve_observed_playtime_history() {
+        let storage = StorageHost::connect(
+            &std::env::var("VOX_TEST_ADMIN_URL").unwrap(),
+            &std::env::var("VOX_TEST_RUNTIME_URL").unwrap(),
+        )
+        .await
+        .unwrap();
+        Timeline::initialize(&storage).await.unwrap();
+        let service = ConnectionService::new(storage, &[0; 32], None, None).unwrap();
+        let tenant = Uuid::new_v4();
+        let account = service
+            .save_account(
+                tenant,
+                Provider::PlayStation,
+                vox_connections::providers::LinkedAccount {
+                    account: vox_connections::providers::Account {
+                        id: "12345".into(),
+                        display_name: Some("PSN fixture".into()),
+                    },
+                    tokens: vox_connections::providers::Tokens {
+                        access_token: "fixture-access".into(),
+                        refresh_token: "fixture-refresh".into(),
+                        expires_in: 3600,
+                        refresh_expires_in: None,
+                    },
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let links = service.module_links();
+        let link = links
+            .create(
+                tenant,
+                LinkRequest::playstation_timeline(
+                    account.instance_id,
+                    super::super::playstation_history::EXPORT,
+                ),
+            )
+            .await
+            .unwrap();
+        let scoped = service
+            .storage
+            .open(tenant, account.instance_id)
+            .await
+            .unwrap();
+        for (revision, played_at, total, expected) in [
+            (1, "2026-12-07T12:30:00Z", "18000", 1),
+            (2, "2026-12-08T12:30:00Z", "19800", 2),
+            (3, "2026-12-09T12:30:00Z", "17000", 2),
+            (4, "2026-12-10T12:30:00Z", "19800", 2),
+        ] {
+            let data = serde_json::from_value(json!({
+                "title_id": "PPSA00001",
+                "title": "Astro Bot",
+                "platform": "PS5",
+                "category": "ps5_native_game",
+                "last_played_at": played_at,
+                "play_duration_seconds": total
+            }))
+            .unwrap();
+            scoped
+                .upsert(
+                    playstation::GAMES,
+                    Upsert {
+                        schema_version: 1,
+                        provider_key: "12345:PPSA00001".into(),
+                        order: SourceOrder::Revision(revision),
+                        data,
+                    },
+                )
+                .await
+                .unwrap();
+            super::super::playstation_history::capture(&scoped)
+                .await
+                .unwrap();
+            super::super::playstation_history::capture(&scoped)
+                .await
+                .unwrap();
+            links.deliver().await.unwrap();
+            let page = service
+                .timeline()
+                .query(tenant, Query::default(), &[link.id])
+                .await
+                .unwrap();
+            let events = page["events"].as_array().unwrap();
+            assert_eq!(events.len(), expected);
+            let event = &events[0]["event"];
+            assert_eq!(event["title"], "Astro Bot");
+            assert!(event["ended_at"].is_null());
+            assert_eq!(
+                event["content"]["duration_seconds"],
+                if expected == 1 { 18000 } else { 1800 }
+            );
+            assert_eq!(
+                events[expected - 1]["event"]["occurred_at"],
+                "2026-12-07T12:30:00Z"
+            );
+            assert!(event["content"].get("total_seconds").is_none());
+        }
+    }
 
     #[tokio::test]
     #[ignore = "requires the isolated database created by deploy/verify.sh"]

@@ -69,12 +69,12 @@ const RECEIVERS: &[InputBinding] = &[InputBinding {
 }];
 
 impl LinkRequest {
-    pub(crate) fn playstation_gameplay(instance_id: Uuid) -> Self {
+    pub(crate) fn playstation_timeline(instance_id: Uuid, export: &str) -> Self {
         Self {
             source: Source {
                 module: crate::connections::Provider::PlayStation.module().into(),
                 instance_id,
-                export: crate::connections::playstation_import::EXPORT.into(),
+                export: export.into(),
             },
             target_module: crate::timeline::MODULE.into(),
             input: crate::timeline::INPUT.into(),

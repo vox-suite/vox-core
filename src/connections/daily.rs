@@ -17,6 +17,7 @@ const DUE_ACCOUNTS: &str = "SELECT a.tenant_id, a.instance_id FROM vox_connector
                  JOIN vox_storage.bindings b USING (tenant_id, instance_id)
                  LEFT JOIN vox_connectors.module_contracts c ON c.tenant_id = a.tenant_id AND c.module = a.provider
                  WHERE a.provider = ANY($1) AND (a.provider <> 'github' OR cardinality(a.github_repositories) > 0)
+                   AND (a.provider <> 'playstation' OR a.account_id <> 'import')
                    AND b.active AND a.sync_error IS DISTINCT FROM 'reconnect_required'
                    AND COALESCE((c.contract->>'sync_to_database')::boolean, TRUE)
                    AND (a.sync_state <> 'running' OR a.sync_deadline <= now())
@@ -24,6 +25,7 @@ const DUE_ACCOUNTS: &str = "SELECT a.tenant_id, a.instance_id FROM vox_connector
                        CASE WHEN a.sync_error = 'rate_limited' THEN interval '2 hours'
                             WHEN a.sync_state = 'paused' THEN interval '1 minute'
                             WHEN a.sync_state IN ('failed', 'running') OR a.provider = 'spotify' THEN interval '15 minutes'
+                            WHEN a.provider = 'playstation' THEN interval '30 minutes'
                             ELSE interval '1 day' END)
                  ORDER BY a.last_attempt_at NULLS FIRST LIMIT 8";
 
@@ -230,7 +232,10 @@ impl ConnectionService {
             self.module_links()
                 .create(
                     tenant,
-                    LinkRequest::playstation_gameplay(account.instance_id),
+                    LinkRequest::playstation_timeline(
+                        account.instance_id,
+                        playstation_import::EXPORT,
+                    ),
                 )
                 .await?;
         }
@@ -275,6 +280,7 @@ impl ConnectionService {
         let providers: Vec<_> = [
             Provider::Github,
             Provider::Spotify,
+            Provider::PlayStation,
             Provider::GoogleCalendar,
             Provider::DevRev,
         ]
@@ -316,6 +322,61 @@ impl ConnectionService {
 mod tests {
     use super::*;
     use sea_orm::TransactionTrait;
+
+    #[tokio::test]
+    #[ignore = "requires the isolated database created by deploy/verify.sh"]
+    async fn schedules_playstation_accounts_only_when_a_live_sync_is_due() {
+        let storage = crate::StorageHost::connect(
+            &std::env::var("VOX_TEST_ADMIN_URL").unwrap(),
+            &std::env::var("VOX_TEST_RUNTIME_URL").unwrap(),
+        )
+        .await
+        .unwrap();
+        let tx = storage.admin.begin().await.unwrap();
+        let tenant = Uuid::new_v4();
+        let due = Uuid::new_v4();
+        for (instance, account, minutes, sync_error) in [
+            (due, "123", 31, None),
+            (Uuid::new_v4(), "456", 29, None),
+            (Uuid::new_v4(), "import", 90, None),
+            (Uuid::new_v4(), "789", 90, Some("reconnect_required")),
+            (Uuid::new_v4(), "012", 90, Some("rate_limited")),
+        ] {
+            tx.execute(stmt(
+                "INSERT INTO vox_storage.bindings(instance_id, tenant_id, module, grants)
+                 VALUES ($1,$2,'playstation','[]')",
+                [instance.into(), tenant.into()],
+            ))
+            .await
+            .unwrap();
+            tx.execute(stmt(
+                "INSERT INTO vox_connectors.accounts(instance_id, tenant_id, provider, account_id,
+                    credentials, sync_state, last_attempt_at, sync_error)
+                 VALUES ($1,$2,'playstation',$3,''::bytea,'succeeded',
+                    now()-make_interval(mins => $4),$5)",
+                [
+                    instance.into(),
+                    tenant.into(),
+                    account.into(),
+                    minutes.into(),
+                    sync_error.into(),
+                ],
+            ))
+            .await
+            .unwrap();
+        }
+        let rows = tx
+            .query_all(stmt(DUE_ACCOUNTS, [vec!["playstation".to_owned()].into()]))
+            .await
+            .unwrap();
+        let selected: Vec<_> = rows
+            .iter()
+            .filter(|row| column::<Uuid>(row, "tenant_id").unwrap() == tenant)
+            .map(|row| column::<Uuid>(row, "instance_id").unwrap())
+            .collect();
+        assert_eq!(selected, [due]);
+        tx.rollback().await.unwrap();
+    }
 
     #[tokio::test]
     #[ignore = "requires the isolated database created by deploy/verify.sh"]

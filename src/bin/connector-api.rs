@@ -563,6 +563,8 @@ async fn ask_meeting(
 struct MeetingAnalysisOptions {
     #[serde(default)]
     include_title: bool,
+    #[serde(default)]
+    include_debrief: bool,
 }
 
 async fn analyze_meeting(
@@ -575,8 +577,17 @@ async fn analyze_meeting(
         StatusCode::SERVICE_UNAVAILABLE,
         "agent_unavailable",
     ))?;
-    let (analysis, title) = agent.analyze_meeting(&input).await.map_err(agent_error)?;
+    let (analysis, title, debrief) = if options.include_debrief {
+        let (analysis, title, debrief) = agent.analyze_meeting_with_debrief(&input).await.map_err(agent_error)?;
+        (analysis, title, Some(debrief))
+    } else {
+        let (analysis, title) = agent.analyze_meeting(&input).await.map_err(agent_error)?;
+        (analysis, title, None)
+    };
     let mut value = json!(analysis);
+    if let Some(debrief) = debrief {
+        value["debrief"] = debrief;
+    }
     if options.include_title && let Some(title) = title {
         value["suggested_title"] = json!(title);
     }
@@ -1005,7 +1016,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             &required("PSN_REDIRECT_URI")?,
         )?)
     } else {
-        None
+        Some(vox_core::connections::playstation_login::browser_client()?)
     };
     let google = if let Ok(callback) = env::var("GOOGLE_CONNECTOR_REDIRECT_URI") {
         let url = url::Url::parse(&callback)?;
@@ -1058,6 +1069,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let storage = connect_storage(&admin, &runtime).await?;
     vox_core::timeline::Timeline::initialize(&storage).await?;
     vox_core::meetings::Meetings::initialize(&storage).await?;
+    vox_core::connections::playstation_history::initialize(&storage).await?;
     storage.provision(&github::manifest()).await?;
     storage.provision(&devrev::manifest()).await?;
     let service = Arc::new(

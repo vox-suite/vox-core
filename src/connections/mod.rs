@@ -9,6 +9,8 @@ pub mod meeting_access;
 mod oauth_link;
 mod page_checkpoint;
 pub(crate) mod playstation_import;
+pub mod playstation_login;
+pub mod playstation_history;
 mod spotify_history;
 mod sync;
 mod sync_history;
@@ -17,6 +19,8 @@ mod sync_status;
 pub use contract::ConnectorContract;
 pub use sync_status::AccountStatus;
 pub use vox_connections::{ConnectorFunction, FunctionOperation, ModelAccess};
+
+use std::sync::Arc;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use sea_orm::{ConnectionTrait, QueryResult, TransactionTrait};
@@ -30,7 +34,7 @@ use vox_connections::{
     },
 };
 
-use crate::{StorageHost, backend, column, stmt};
+use crate::{StorageHost, backend, column, module_links::LinkRequest, stmt};
 use credentials::Cipher;
 
 #[derive(Debug, thiserror::Error)]
@@ -319,10 +323,25 @@ impl ConnectionService {
             .await
     }
 
-    pub async fn link_playstation(&self, tenant: Uuid, npsso: &str) -> Result<ConnectedAccount> {
+    pub async fn link_playstation(
+        self: &Arc<Self>,
+        tenant: Uuid,
+        npsso: &str,
+    ) -> Result<ConnectedAccount> {
         let linked = self.playstation()?.link(npsso).await?;
-        self.save_account(tenant, Provider::PlayStation, linked, None)
-            .await
+        let account = self
+            .save_account(tenant, Provider::PlayStation, linked, None)
+            .await?;
+        self.module_links()
+            .create(
+                tenant,
+                LinkRequest::playstation_timeline(account.instance_id, playstation_history::EXPORT),
+            )
+            .await?;
+        if let Err(error) = self.start_sync(tenant, account.instance_id).await {
+            tracing::debug!(%error, "PlayStation initial sync was not queued");
+        }
+        Ok(account)
     }
 
     pub async fn list_accounts(&self, tenant: Uuid) -> Result<Vec<ConnectedAccount>> {
@@ -510,6 +529,13 @@ pub(crate) fn connector_event(
     {
         use vox_connections::ModuleFunction;
         return Some((playstation::MODULE, playstation_import::EmitGameplay::FUNCTION.id));
+    }
+    if module == playstation::MODULE
+        && resource == playstation_history::RESOURCE
+        && export.is_none_or(|export| export == playstation_history::EXPORT)
+    {
+        use vox_connections::ModuleFunction;
+        return Some((playstation::MODULE, playstation_history::EmitPlaytime::FUNCTION.id));
     }
     let provider = Provider::for_module(module)?;
     provider
