@@ -278,6 +278,22 @@ impl<'a> Tasks<'a> {
         Ok(())
     }
     pub(crate) async fn follow_up(&self, tenant: Uuid, m: &Value) -> Result<()> {
+        self.import_actions(tenant, m, false).await
+    }
+
+    /// Historical review is opt-in and only reads this account's stored recap.
+    pub async fn import_meeting(
+        &self,
+        tenant: Uuid,
+        id: Uuid,
+        include_unknown: bool,
+    ) -> Result<()> {
+        let snapshot = crate::meetings::Meetings(self.0).get(tenant, id).await?;
+        self.import_actions(tenant, &snapshot, include_unknown)
+            .await
+    }
+
+    async fn import_actions(&self, tenant: Uuid, m: &Value, include_unknown: bool) -> Result<()> {
         let analysis = &m["analysis"];
         if analysis["stale"] != false {
             return Ok(());
@@ -298,7 +314,12 @@ impl<'a> Tasks<'a> {
             return Ok(());
         };
         for (i, a) in actions.iter().take(50).enumerate() {
-            if a["owner"] != "me" || a["evidence_ids"].as_array().is_none_or(Vec::is_empty) {
+            let origin = match a["owner"].as_str() {
+                Some("me") => "meeting",
+                Some("unknown") if include_unknown => "meeting_unassigned",
+                _ => continue,
+            };
+            if a["evidence_ids"].as_array().is_none_or(Vec::is_empty) {
                 continue;
             }
             let (Some(key), Some(title)) =
@@ -325,7 +346,7 @@ impl<'a> Tasks<'a> {
                 format!("meeting:{id}:{key}"),
                 title,
                 deadline,
-                "meeting",
+                origin,
                 Some(id),
                 due.is_none(),
             )
@@ -373,5 +394,19 @@ mod tests {
         let after = tasks.list(owner).await.unwrap();
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].state, "confirmed");
+        let mut review = m.clone();
+        review["analysis"]["response"]["analysis"]["actions"][1]["owner"] = json!("unknown");
+        tasks.follow_up(owner, &review).await.unwrap();
+        assert_eq!(tasks.list(owner).await.unwrap().len(), 1);
+        for _ in 0..2 {
+            tasks.import_actions(owner, &review, true).await.unwrap();
+        }
+        let reviewed = tasks.list(owner).await.unwrap();
+        assert_eq!(reviewed.len(), 2);
+        assert!(
+            reviewed
+                .iter()
+                .any(|t| t.state == "suggested" && t.origin == "meeting_unassigned")
+        );
     }
 }

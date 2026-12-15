@@ -80,7 +80,11 @@ pub(super) async fn run(
                     format!(
                         "{} · {} · due {}",
                         t.title,
-                        t.state,
+                        if t.origin == "meeting_unassigned" && t.state == "suggested" {
+                            "suggested, owner unclear"
+                        } else {
+                            &t.state
+                        },
                         t.due.format("%d %b %Y %H:%M UTC")
                     )
                 })

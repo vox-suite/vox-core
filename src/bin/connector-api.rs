@@ -426,6 +426,24 @@ async fn voice_reply(
     Ok(Json(json!({"reply":reply})))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewActions {
+    include_unknown: bool,
+}
+async fn review_actions(
+    State(state): State<AppState>,
+    Tenant(t): Tenant,
+    Path(id): Path<Uuid>,
+    Json(options): Json<ReviewActions>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .service
+        .tasks()
+        .import_meeting(t, id, options.include_unknown)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
 async fn list_tasks(
     State(state): State<AppState>,
     Tenant(t): Tenant,
@@ -931,6 +949,10 @@ fn app(state: AppState) -> Router {
         .route(
             "/v1/connector-accounts/tasks",
             get(list_tasks).post(create_task),
+        )
+        .route(
+            "/v1/connector-accounts/tasks/from-meeting/{id}",
+            post(review_actions),
         )
         .route("/v1/connector-accounts/tasks/{id}", post(change_task))
         .route(

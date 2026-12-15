@@ -77,7 +77,7 @@ pub(super) async fn handle(
                     .map(|v| v.0)
                 }
                 Some("search_meetings") => {
-                    if state.service.meeting_local_day(zone).await.is_err() {
+                    if zone != "UTC" && state.service.meeting_local_day(zone).await.is_err() {
                         return error(-32602, "Invalid timezone");
                     }
                     state

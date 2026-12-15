@@ -857,6 +857,15 @@ mod tests {
             hits.iter()
                 .all(|h| h.reference.projection == "summary" && !h.text.contains("Private"))
         );
+        for topic in ["Launch readiness", ""] {
+            q.topic = topic.into();
+            let fast = search
+                .run(&service, owner, &q, "UTC", &client)
+                .await
+                .unwrap();
+            assert_eq!(fast[0].reference.meeting_id, id);
+            assert_eq!(fast[0].text, "Approved summary");
+        }
         q.from = chrono::NaiveDate::from_ymd_opt(2025, 1, 1);
         assert!(
             search

@@ -346,7 +346,7 @@ impl Search {
         }
         let meetings = service.meetings();
         let scope = meetings.scope(tenant).await?;
-        meetings.refresh_index(tenant, &scope, access).await?;
+
         let instance = scope.instance_id();
         let topic = keywords(&q.topic);
         let source = q.source.as_deref().unwrap_or("").trim().to_lowercase();
@@ -365,15 +365,62 @@ impl Search {
             zone.to_owned().into(),
             topic.clone().into(),
         ];
+        // Read the current index without taking the per-tenant writer lock. A missing
+        // first passage means a capture, rename or access change still needs indexing.
         let filters = FILTERS;
+        let (tx, table) = scope.read_resource(RESOURCE).await?;
+        let mut lookup = params[..8].to_vec();
+        lookup.push(q.topic.trim().to_owned().into());
+        let quick=tx.query_all(stmt(format!(r#"
+          WITH missing AS (
+            SELECT 1 FROM {table} r
+            CROSS JOIN (VALUES ('summary',$3::boolean),('transcript',$4::boolean)) v(kind,allowed)
+            WHERE r.tenant_id=$1 AND r.instance_id=$2 AND r.deleted_at IS NULL AND v.allowed
+              AND NOT EXISTS (SELECT 1 FROM {INDEX} p WHERE p.tenant_id=r.tenant_id
+                AND p.instance_id=r.instance_id AND p.meeting_id::text=r.provider_key
+                AND p.projection=v.kind AND p.part=0 AND p.revision=(r.f_listing::jsonb->>'revision')::bigint
+                AND p.title=r.f_listing::jsonb->>'title') LIMIT 1
+          ), candidates AS (
+            SELECT p.meeting_id,p.title,p.created_at,p.start_ms,p.projection,p.body,p.part
+            FROM {INDEX} p JOIN {table} r ON r.tenant_id=p.tenant_id AND r.instance_id=p.instance_id
+              AND r.provider_key=p.meeting_id::text AND r.deleted_at IS NULL
+              AND (r.f_listing::jsonb->>'revision')::bigint=p.revision AND r.f_listing::jsonb->>'title'=p.title
+            WHERE {filters} AND (($9='' AND p.part=0) OR
+              ($9<>'' AND p.part<3 AND (lower(p.title)=lower($9)
+              OR lower(regexp_replace(p.title,'^[^:]+:[[:space:]]*',''))=lower($9))))
+            ORDER BY p.part,p.created_at DESC,p.meeting_id,p.projection LIMIT 18
+          )
+          SELECT EXISTS(SELECT FROM missing) AS stale,c.* FROM (SELECT 1) dummy LEFT JOIN candidates c ON true
+          ORDER BY c.part,c.created_at DESC,c.meeting_id,c.projection"#),lookup)).await.map_err(backend)?;
+        tx.commit().await.map_err(backend)?;
+        let stale = column::<bool>(&quick[0], "stale")?;
+        let matched = column::<Option<Uuid>>(&quick[0], "meeting_id")?.is_some();
+        if !stale && (matched || q.topic.trim().is_empty()) {
+            return Self::checked_hits(service, tenant, access, if matched { &quick } else { &[] })
+                .await;
+        }
+        if stale {
+            meetings.refresh_index(tenant, &scope, access).await?;
+        }
         let vector = if !topic.is_empty()
             && let Some(key) = embedding_key()
         {
-            let (vector, more) = embed_batch(&scope, client, &key, &params, Some(&q.topic)).await?;
-            if more {
-                backfill(scope.clone(), client.clone(), key, access);
+            if !stale {
+                embed(
+                    client,
+                    &key,
+                    vec![format!("task: search result | query: {}", q.topic)],
+                )
+                .await
+                .and_then(|vs| vs.into_iter().next())
+            } else {
+                let (vector, more) =
+                    embed_batch(&scope, client, &key, &params, Some(&q.topic)).await?;
+                if more {
+                    backfill(scope.clone(), client.clone(), key, access);
+                }
+                vector
             }
-            vector
         } else {
             None
         };
@@ -391,6 +438,15 @@ impl Search {
             hits AS (SELECT *,row_number() OVER(PARTITION BY meeting_id ORDER BY score DESC,projection,part) AS rn FROM scored)
             SELECT meeting_id,title,created_at,start_ms,projection,body FROM hits WHERE rn<=3 ORDER BY rn,score DESC,created_at DESC LIMIT 18"),args)).await.map_err(backend)?;
         tx.commit().await.map_err(backend)?;
+        Self::checked_hits(service, tenant, access, &rows).await
+    }
+
+    async fn checked_hits(
+        service: &ConnectionService,
+        tenant: Uuid,
+        access: MeetingAccess,
+        rows: &[sea_orm::QueryResult],
+    ) -> crate::connections::Result<Vec<Hit>> {
         let current = service.meeting_access(tenant).await?;
         if (access.summary && !current.summary) || (access.transcript && !current.transcript) {
             return Err(StorageError::Denied.into());
