@@ -29,10 +29,10 @@ mod activity_socket;
 #[cfg(test)]
 #[path = "connector-api/activity_test.rs"]
 mod activity_test;
-#[path = "connector-api/timeline_api.rs"]
-mod timeline_api;
 #[path = "connector-api/meeting_transcription.rs"]
 mod meeting_transcription;
+#[path = "connector-api/timeline_api.rs"]
+mod timeline_api;
 #[cfg(test)]
 #[path = "connector-api/timeline_test.rs"]
 mod timeline_test;
@@ -46,6 +46,7 @@ const GOOGLE_CALLBACK: &str = "/v1/connectors/google/callback";
 struct AppState {
     service: Arc<ConnectionService>,
     agent: Option<Arc<Agent>>,
+    gemini: Option<Arc<vox_core::meetings::transcription::gemini::Gemini>>,
     transcriber: Option<Arc<vox_core::meetings::transcription::Transcriber>>,
     auth_client: reqwest::Client,
     auth_user_url: url::Url,
@@ -578,7 +579,10 @@ async fn analyze_meeting(
         "agent_unavailable",
     ))?;
     let (analysis, title, debrief) = if options.include_debrief {
-        let (analysis, title, debrief) = agent.analyze_meeting_with_debrief(&input).await.map_err(agent_error)?;
+        let (analysis, title, debrief) = agent
+            .analyze_meeting_with_debrief(&input)
+            .await
+            .map_err(agent_error)?;
         (analysis, title, Some(debrief))
     } else {
         let (analysis, title) = agent.analyze_meeting(&input).await.map_err(agent_error)?;
@@ -588,7 +592,9 @@ async fn analyze_meeting(
     if let Some(debrief) = debrief {
         value["debrief"] = debrief;
     }
-    if options.include_title && let Some(title) = title {
+    if options.include_title
+        && let Some(title) = title
+    {
         value["suggested_title"] = json!(title);
     }
     Ok(Json(value))
@@ -895,6 +901,10 @@ fn app(state: AppState) -> Router {
             post(meeting_excerpt),
         )
         .route(
+            "/v1/connector-accounts/meetings/transcriptions/chunk",
+            post(meeting_transcription::chunk),
+        )
+        .route(
             "/v1/connector-accounts/meetings/transcriptions",
             post(meeting_transcription::submit).delete(meeting_transcription::remove),
         )
@@ -1096,6 +1106,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .transpose()?;
     let state = AppState {
         service,
+        gemini: env::var("VOX_MEETINGS_GEMINI_API_KEY")
+            .ok()
+            .filter(|k| !k.trim().is_empty())
+            .or_else(|| env::var("GEMINI_API_KEY").ok())
+            .filter(|k| !k.trim().is_empty())
+            .map(vox_core::meetings::transcription::gemini::Gemini::new)
+            .transpose()?
+            .map(Arc::new),
         transcriber,
         agent: Agent::from_env()?.map(Arc::new),
         auth_user_url,

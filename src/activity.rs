@@ -15,6 +15,9 @@ pub enum Activity {
         count: u32,
     },
     ConnectorStatus,
+    MeetingChanged {
+        id: Uuid,
+    },
     ConnectorRunProgress {
         module: &'static str,
     },

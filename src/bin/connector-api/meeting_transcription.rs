@@ -109,3 +109,27 @@ pub(super) async fn translate(
     let tracks = provider(&state)?.translate(tenant, &input.tickets).await?;
     Ok(Json(json!({ "tracks": tracks })))
 }
+
+pub(super) async fn chunk(
+    State(state): State<AppState>,
+    Tenant(_): Tenant,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Json<Value>, ApiError> {
+    vox_core::modules::spec(vox_core::meetings::MODULE)
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "meetings_unavailable"))?
+        .function::<TranscribeTrack>()?;
+    if headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        != Some("audio/wav")
+    {
+        return Err(ApiError(StatusCode::UNSUPPORTED_MEDIA_TYPE, "expected_wav"));
+    }
+
+    let provider = state.gemini.as_deref().ok_or(ApiError(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "transcription_unavailable",
+    ))?;
+    Ok(Json(json!({"segments":provider.chunk(body).await?})))
+}

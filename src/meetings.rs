@@ -329,7 +329,7 @@ impl Meetings<'_> {
         ]
         .into_iter()
         .collect();
-        scope
+        let saved = scope
             .upsert(
                 RESOURCE,
                 Upsert {
@@ -341,6 +341,12 @@ impl Meetings<'_> {
             )
             .await?;
         lock.commit().await.map_err(backend)?;
+        if saved.changed {
+            self.0.activity.publish(
+                tenant,
+                crate::activity::Activity::MeetingChanged { id: listing.id },
+            );
+        }
         Ok(())
     }
 
@@ -470,7 +476,8 @@ impl Meetings<'_> {
             .ok_or(StorageError::Backend)?;
         let mut listing: Listing =
             serde_json::from_str(source).map_err(|_| StorageError::Backend)?;
-        if listing.title != title {
+        let changed = listing.title != title;
+        if changed {
             listing.title = title.into();
             snapshot["display_title"] = json!(title);
             record.data.insert(
@@ -495,6 +502,11 @@ impl Meetings<'_> {
                 .await?;
         }
         lock.commit().await.map_err(backend)?;
+        if changed {
+            self.0
+                .activity
+                .publish(tenant, crate::activity::Activity::MeetingChanged { id });
+        }
         Ok(())
     }
 

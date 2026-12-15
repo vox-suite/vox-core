@@ -74,6 +74,7 @@ async fn stream(
     let mut pending_events = Vec::new();
     let mut status_changed = false;
     let mut pending_runs = HashSet::new();
+    let mut pending_meetings = HashSet::new();
 
     loop {
         tokio::select! {
@@ -97,6 +98,7 @@ async fn stream(
                         }).or_insert(event.activity);
                     }
                     Activity::ConnectorStatus => status_changed = true,
+                    Activity::MeetingChanged { id } => { pending_meetings.insert(*id); }
                     Activity::ConnectorRunProgress { module } => { pending_runs.insert(*module); }
                     Activity::ConnectorEvent { module, capability, listener } => {
                         let key = (*module, *capability, *listener);
@@ -110,12 +112,13 @@ async fn stream(
                     }
                 }
             }
-            _ = batch.tick(), if status_changed || !pending.is_empty() || !pending_events.is_empty() || !pending_runs.is_empty() => {
+            _ = batch.tick(), if status_changed || !pending.is_empty() || !pending_events.is_empty() || !pending_runs.is_empty() || !pending_meetings.is_empty() => {
                 for activity in pending.drain().map(|(_, activity)| activity)
                     .chain(pending_events.drain(..).map(|(module, capability, listener)| {
                         Activity::ConnectorEvent { module, capability, listener }
                     }))
                     .chain(pending_runs.drain().map(|module| Activity::ConnectorRunProgress { module }))
+                    .chain(pending_meetings.drain().map(|id| Activity::MeetingChanged { id }))
                     .chain(status_changed.then_some(Activity::ConnectorStatus)) {
                     let Ok(json) = serde_json::to_string(&activity) else { return; };
                     if !send(&mut socket, Message::Text(json.into())).await { return; }
@@ -136,7 +139,7 @@ mod tests {
     use vox_core::activity::AgentTrace;
 
     #[tokio::test]
-    async fn streams_trace_phases_in_order_only_to_the_owning_tenant() {
+    async fn streams_activity_only_to_the_owning_tenant() {
         let (events, _) = broadcast::channel(8);
         let send_events = events.clone();
         let routes = Router::new().route(
@@ -192,6 +195,22 @@ mod tests {
             let actual: serde_json::Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
             assert_eq!(actual, expected);
         }
+        let id = Uuid::new_v4();
+        send_events
+            .send(TenantActivity {
+                tenant,
+                activity: Activity::MeetingChanged { id },
+            })
+            .unwrap();
+        let event = timeout(Duration::from_secs(1), owner.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(event.to_text().unwrap()).unwrap(),
+            serde_json::json!({"type": "meeting_changed", "id": id})
+        );
         assert!(
             timeout(Duration::from_millis(50), other.next())
                 .await

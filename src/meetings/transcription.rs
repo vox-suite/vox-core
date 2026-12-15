@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::time::Duration;
 
+pub mod gemini;
 mod translation;
 use translation::Translator;
 use uuid::Uuid;
@@ -110,7 +111,7 @@ pub enum Progress {
     Expired,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct Segment {
     start_ms: u64,
     end_ms: u64,
