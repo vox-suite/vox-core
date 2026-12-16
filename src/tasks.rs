@@ -130,6 +130,7 @@ pub struct Create {
 pub enum Change {
     State(String),
     Description(String),
+    FillDescription(String),
 }
 
 fn description(value: &str) -> Result<Option<&str>> {
@@ -139,6 +140,70 @@ fn description(value: &str) -> Result<Option<&str>> {
     }
     Ok((!value.is_empty()).then_some(value))
 }
+fn useful_context<'a>(title: &str, text: Option<&'a str>) -> Option<&'a str> {
+    let text = description(text?).ok()??;
+    let normalize = |s: &str| s.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
+    let normalized = normalize(text);
+    (!matches!(normalized.as_str(), "" | "n/a" | "none" | "unknown")
+        && normalized != normalize(title))
+    .then_some(text)
+}
+
+fn request_description(
+    title: &str,
+    details: Option<&str>,
+    request: &str,
+    source: SuggestionSource,
+) -> String {
+    if let Some(details) = useful_context(title, details) {
+        return details.to_owned();
+    }
+    let origin = match source {
+        SuggestionSource::Voice => "voice chat",
+        SuggestionSource::Chat => "chat",
+        SuggestionSource::DayEvent => "day review",
+    };
+    // Keep the fallback scoped to a short request, never a conversation history.
+    if let Some(text) = useful_context(title, Some(request))
+        .filter(|s| s.chars().count() <= 500 && s.lines().count() == 1)
+    {
+        return format!("Your request in {origin} was “{text}”");
+    }
+    format!("You asked Vox to remember this during your {origin}.")
+}
+
+fn meeting_description(meeting: &Value, action: &Value, title: &str) -> String {
+    if let Some(notes) = useful_context(title, action["notes"].as_str()) {
+        return notes.to_owned();
+    }
+    let analysis = &meeting["analysis"];
+    let evidence = action["evidence_ids"].as_array();
+    for path in ["/debrief/summary", "/response/analysis/overview"] {
+        if let Some(lines) = analysis.pointer(path).and_then(Value::as_array) {
+            for line in lines {
+                if line["evidence_ids"].as_array().is_some_and(|ids| {
+                    ids.iter()
+                        .any(|id| id.is_string() && evidence.is_some_and(|refs| refs.contains(id)))
+                }) && let Some(text) = useful_context(title, line["text"].as_str())
+                {
+                    return text.to_owned();
+                }
+            }
+        }
+    }
+    let topic = meeting["display_title"]
+        .as_str()
+        .or_else(|| meeting["title"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 200 && !s.contains('\0'));
+    match topic {
+        Some(topic) => format!(
+            "This follow-up came from “{topic}”. Open the meeting to review the discussion."
+        ),
+        None => "Open the linked meeting to review the discussion behind this follow-up.".into(),
+    }
+}
+
 pub struct Tasks<'a>(&'a StorageHost);
 fn effective(state: &str, due: DateTime<Utc>, now: DateTime<Utc>) -> &str {
     if state == "suggested" && due <= now {
@@ -309,11 +374,12 @@ impl<'a> Tasks<'a> {
         )
         .await
     }
-    pub async fn suggest(
+    pub(crate) async fn suggest(
         &self,
         tenant: Uuid,
         title: &str,
         details: Option<&str>,
+        request: &str,
         due: Option<DateTime<Utc>>,
         source: SuggestionSource,
     ) -> Result<()> {
@@ -327,7 +393,7 @@ impl<'a> Tasks<'a> {
             tenant,
             format!("agent:{}", Uuid::new_v4()),
             title,
-            details,
+            Some(&request_description(title, details, request, source)),
             date,
             source.origin(),
             None,
@@ -359,6 +425,19 @@ impl<'a> Tasks<'a> {
                 }
                 transition(current, &next)?;
                 row.data.insert("state".into(), json!(next));
+            }
+            Change::FillDescription(text) => {
+                if row
+                    .data
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| !value.trim().is_empty())
+                {
+                    return Ok(());
+                }
+                let details = description(&text)?
+                    .ok_or_else(|| StorageError::Invalid("empty task description".into()))?;
+                row.data.insert("description".into(), json!(details));
             }
             Change::Description(text) => {
                 row.data
@@ -452,7 +531,7 @@ impl<'a> Tasks<'a> {
                 tenant,
                 format!("meeting:{id}:{key}"),
                 title,
-                a["notes"].as_str(),
+                Some(&meeting_description(m, a, title)),
                 deadline,
                 origin,
                 Some(id),
@@ -466,6 +545,43 @@ impl<'a> Tasks<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn suggestions_keep_context_without_repeating_the_title() {
+        let title = "Send the proposal";
+        let request = "Please send the proposal to Priya for Friday’s review";
+        for source in [SuggestionSource::Chat, SuggestionSource::Voice] {
+            let details = "Include the cost breakdown Priya requested for Friday’s review.";
+            assert_eq!(
+                request_description(title, Some(details), request, source),
+                details
+            );
+            for missing in [None, Some("  "), Some("SEND THE PROPOSAL."), Some("N/A")] {
+                assert!(request_description(title, missing, request, source).contains("Priya"));
+            }
+            assert!(
+                !request_description(title, None, "unrelated\nconversation", source)
+                    .contains("unrelated")
+            );
+        }
+    }
+
+    #[test]
+    fn follow_up_context_uses_only_matching_recap_evidence() {
+        let meeting = json!({"title":"Budget review","analysis":{"debrief":{"summary":[
+            {"text":"Unrelated roadmap.","evidence_ids":["other"]},
+            {"text":"The client needs the itemized costs.","evidence_ids":["mic1"]}
+        ]}}});
+        let mut action = json!({"evidence_ids":["mic1"],"notes":"Send proposal"});
+        assert_eq!(
+            meeting_description(&meeting, &action, "Send proposal"),
+            "The client needs the itemized costs."
+        );
+        action["evidence_ids"] = json!(["mic2"]);
+        let details = meeting_description(&meeting, &action, "Send proposal");
+        assert!(details.contains("Budget review"));
+        assert!(!details.contains("costs"));
+    }
+
     #[test]
     fn descriptions_and_legacy_commands() {
         assert_eq!(description("  ").unwrap(), None);
@@ -541,6 +657,52 @@ mod tests {
     }
     #[tokio::test]
     #[ignore = "isolated Postgres"]
+    async fn chat_and_voice_suggestions_save_descriptions() {
+        let db = StorageHost::connect(
+            &std::env::var("VOX_TEST_ADMIN_URL").unwrap(),
+            &std::env::var("VOX_TEST_RUNTIME_URL").unwrap(),
+        )
+        .await
+        .unwrap();
+        Tasks::initialize(&db).await.unwrap();
+        let tasks = Tasks(&db);
+        let owner = Uuid::new_v4();
+        tasks
+            .suggest(
+                owner,
+                "Send proposal",
+                Some("Include Priya’s cost breakdown."),
+                "Send proposal",
+                None,
+                SuggestionSource::Chat,
+            )
+            .await
+            .unwrap();
+        tasks
+            .suggest(
+                owner,
+                "Call Sam",
+                None,
+                "Call Sam about Friday’s launch",
+                None,
+                SuggestionSource::Voice,
+            )
+            .await
+            .unwrap();
+        let rows = tasks.list(owner).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|row| row.origin == "chat"
+            && row.description.as_deref() == Some("Include Priya’s cost breakdown.")));
+        assert!(rows.iter().any(|row| {
+            row.origin == "voice"
+                && row
+                    .description
+                    .as_deref()
+                    .is_some_and(|text| text.contains("Friday’s launch"))
+        }));
+    }
+    #[tokio::test]
+    #[ignore = "isolated Postgres"]
     async fn task_list_checks_live_grants_and_account_scope() {
         let db = StorageHost::connect(
             &std::env::var("VOX_TEST_ADMIN_URL").unwrap(),
@@ -571,6 +733,20 @@ mod tests {
         let rows = tasks.list(owner).await.unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].title, "Day 1");
+        for text in ["Include the revised estimates.", "Overwrite attempt"] {
+            tasks
+                .apply_change(owner, rows[0].id, Change::FillDescription(text.into()))
+                .await
+                .unwrap();
+        }
+        let filled = tasks.list(owner).await.unwrap();
+        assert_eq!(
+            filled[0].description.as_deref(),
+            Some("Include the revised estimates.")
+        );
+        assert_eq!(filled[0].state, rows[0].state);
+        assert_eq!(filled[0].due, rows[0].due);
+        assert!(filled[1].description.is_none());
         assert_eq!(rows[0].due.timestamp_subsec_nanos(), 123_456_000);
         assert!(tasks.list(Uuid::new_v4()).await.unwrap().is_empty());
         db.revoke(owner, scope.instance_id()).await.unwrap();
