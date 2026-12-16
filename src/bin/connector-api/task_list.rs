@@ -1,84 +1,26 @@
 use super::*;
 use axum::{Extension, http::HeaderMap};
-use sha2::{Digest, Sha256};
-use std::{sync::Mutex, time::Instant};
 use vox_core::tasks::{Task, TaskReader};
-
-const MAX_ROUTES: usize = 1024;
-const ROUTE_TTL: Duration = Duration::from_secs(300);
-
-type Fingerprint = [u8; 32];
-type Readers = HashMap<Fingerprint, (Instant, TaskReader)>;
-
-#[derive(Clone, Default)]
-pub(super) struct Routes(Arc<Mutex<Readers>>);
-
-impl Routes {
-    fn get(&self, key: &Fingerprint) -> Option<TaskReader> {
-        let routes = self.0.lock().ok()?;
-        let (since, reader) = routes.get(key)?;
-        (since.elapsed() < ROUTE_TTL).then(|| reader.clone())
-    }
-
-    fn remember(&self, key: Fingerprint, reader: TaskReader) {
-        let Ok(mut routes) = self.0.lock() else {
-            return;
-        };
-        if routes.len() >= MAX_ROUTES {
-            routes.retain(|_, (since, _)| since.elapsed() < ROUTE_TTL);
-            if routes.len() >= MAX_ROUTES {
-                if let Some(oldest) = routes
-                    .iter()
-                    .min_by_key(|(_, (since, _))| *since)
-                    .map(|(k, _)| *k)
-                {
-                    routes.remove(&oldest);
-                }
-            }
-        }
-        routes.insert(key, (Instant::now(), reader));
-    }
-
-    fn forget(&self, key: &Fingerprint) {
-        if let Ok(mut routes) = self.0.lock() {
-            routes.remove(key);
-        }
-    }
-}
-
+type Routes = read_session::Routes<TaskReader>;
 pub(super) async fn list(
     State(state): State<AppState>,
     Extension(routes): Extension<Routes>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<Task>>, ApiError> {
-    let token = bearer(&headers)?;
-    let key = Sha256::digest(token.as_bytes()).into();
-    let authenticate = SupabaseUser::authenticate(&state, token);
-    if let Some(reader) = routes.get(&key) {
-        // A previously verified token can start a read concurrently. Never serve
-        // the result until Supabase confirms the same account on this request.
-        let (auth, rows) = tokio::join!(authenticate, reader.list());
-        let verified = auth.and_then(|user| {
-            if user.id != reader.tenant() {
-                return Err(ApiError(StatusCode::UNAUTHORIZED, "sign_in_required"));
-            }
-            Ok(Json(rows?))
-        });
-        if verified.is_err() {
-            routes.forget(&key);
-        }
-        return verified;
-    }
-    let user = authenticate.await?;
-    let reader = state.service.tasks().reader(user.id).await?;
-    let rows = reader.list().await?;
-    routes.remember(key, reader);
-    Ok(Json(rows))
+    let service = &state.service;
+    read_session::read(
+        &state,
+        &routes,
+        &headers,
+        |id| async move { Ok(service.tasks().reader(id).await?) },
+        |reader| async move { Ok(Json(reader.list().await?)) },
+    )
+    .await
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::net::TcpListener;
     use vox_core::tasks::{Create, Tasks};

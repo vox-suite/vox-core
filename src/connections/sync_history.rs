@@ -1,11 +1,10 @@
 use chrono::{DateTime, Utc};
-use sea_orm::ConnectionTrait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{ConnectionService, Provider, Result, sync_status::SyncCounts};
-use crate::{backend, column, stmt};
+use crate::{column, stmt};
 
 #[derive(Serialize)]
 pub struct SyncRun {
@@ -24,10 +23,7 @@ pub struct SyncRun {
 
 impl ConnectionService {
     pub async fn sync_runs(&self, tenant: Uuid, provider: Provider) -> Result<Vec<SyncRun>> {
-        let rows = self
-            .storage
-            .admin
-            .query_all(stmt(
+        let rows = crate::read::rows(&self.storage.admin,stmt(
                 "SELECT r.id, r.instance_id, COALESCE(a.display_name, a.account_id) AS account,
                         r.origin, r.started_at, r.deadline, COALESCE(r.finished_at,
                             CASE WHEN r.deadline <= now() THEN r.deadline END) AS finished_at,
@@ -48,9 +44,7 @@ impl ConnectionService {
                           r.started_at DESC, r.id
                  LIMIT 30",
                 [tenant.into(), provider.module().into()],
-            ))
-            .await
-            .map_err(backend)?;
+            )).await?;
         rows.iter()
             .map(|row| {
                 Ok(SyncRun {

@@ -68,15 +68,15 @@ impl AgentIdentity {
 
 impl ConnectionService {
     pub async fn agent_identity(&self, tenant: Uuid) -> Result<AgentIdentity> {
-        let row = self
-            .storage
-            .admin
-            .query_one(crate::stmt(
+        let row = crate::read::rows(
+            &self.storage.admin,
+            crate::stmt(
                 "SELECT identity FROM vox_connectors.agent_identities WHERE tenant_id=$1",
                 [tenant.into()],
-            ))
-            .await
-            .map_err(crate::backend)?;
+            ),
+        )
+        .await?
+        .pop();
         let Some(row) = row else {
             return Ok(AgentIdentity::default());
         };

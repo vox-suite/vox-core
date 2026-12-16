@@ -1,7 +1,7 @@
 //! Account-owned tasks. Unaccepted suggestions expire at read and transition time.
 use crate::{ScopedStorage, StorageHost, backend, column, stmt};
 use chrono::{DateTime, Duration, Utc};
-use sea_orm::{ConnectionTrait, TransactionTrait, sqlx};
+use sea_orm::{ConnectionTrait, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -136,33 +136,6 @@ fn transition(current: &str, next: &str) -> Result<()> {
         Err(StorageError::Conflict)
     }
 }
-impl ScopedStorage {
-    async fn task_rows(&self) -> Result<Vec<sqlx::postgres::PgRow>> {
-        let pool = self.db.get_postgres_connection_pool();
-        let query = || {
-            sqlx::query("SELECT * FROM vox_storage.list_tasks($1, $2, $3)")
-                .bind(self.tenant)
-                .bind(self.instance_id())
-                .bind(self.generation)
-        };
-        // Avoid a separate network ping on idle connections. Only retry a failed
-        // transport on this read-only operation, through the normal checked pool.
-        let result = if let Some(mut conn) = pool.try_acquire() {
-            match query().fetch_all(&mut *conn).await {
-                Err(sqlx::Error::Io(_) | sqlx::Error::Tls(_) | sqlx::Error::Protocol(_)) => {
-                    conn.close_on_drop();
-                    drop(conn);
-                    query().fetch_all(pool).await
-                }
-                result => result,
-            }
-        } else {
-            query().fetch_all(pool).await
-        };
-        result.map_err(|_| StorageError::Backend)
-    }
-}
-
 /// An account-bound routing hint. Each read still checks the live binding and grants.
 #[derive(Clone)]
 pub struct TaskReader(ScopedStorage);
@@ -223,20 +196,23 @@ impl<'a> Tasks<'a> {
     }
 
     async fn list_scoped(scope: &ScopedStorage) -> Result<Vec<Task>> {
-        let spec = crate::modules::spec(MODULE).ok_or(StorageError::NotFound)?;
-        if scope.module != MODULE
-            || !spec
-                .storage
-                .iter()
-                .any(|grant| grant.resource == RESOURCE && grant.read)
-        {
-            return Err(StorageError::Denied);
-        }
-        let rows = scope.task_rows().await?;
+        let rows = scope
+            .read_rows(
+                MODULE,
+                RESOURCE,
+                stmt(
+                    "SELECT * FROM vox_storage.list_tasks($1,$2,$3)",
+                    [
+                        scope.tenant.into(),
+                        scope.instance_id().into(),
+                        scope.generation.into(),
+                    ],
+                ),
+            )
+            .await?;
         let now = Utc::now();
-        rows.into_iter()
-            .map(|row| {
-                let r = &sea_orm::QueryResult::from(row);
+        rows.iter()
+            .map(|r| {
                 let id = column::<Option<Uuid>>(r, "id")?.ok_or(StorageError::Denied)?;
                 let due = column(r, "f_due")?;
                 Ok(Task {

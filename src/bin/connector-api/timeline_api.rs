@@ -1,17 +1,19 @@
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     routing::{get, patch, post},
 };
 use serde_json::Value;
 use uuid::Uuid;
 use vox_core::{
     activity::AgentTrace,
-    timeline::{self, CreateEvent, DaysQuery, Query, UpdateEvent},
+    timeline::{self, CreateEvent, DaysQuery, Query, TimelineReader, UpdateEvent},
 };
 
+use super::read_session::{self, Routes};
 use super::{ApiError, AppState, Tenant};
+use std::sync::{Arc, Mutex};
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new().nest(
@@ -35,47 +37,101 @@ async fn types(State(state): State<AppState>, Tenant(_): Tenant) -> Json<Value> 
     Json(state.service.timeline().types())
 }
 
+#[derive(Clone)]
+pub(super) struct TimelineRoute {
+    reader: TimelineReader,
+    links: Arc<Mutex<Option<Vec<Uuid>>>>,
+}
+
+enum View {
+    Events(Query),
+    Days(DaysQuery),
+    Counts(DaysQuery),
+}
+impl View {
+    async fn fetch(&self, reader: &TimelineReader, links: &[Uuid]) -> Result<Value, ApiError> {
+        Ok(match self {
+            Self::Events(q) => reader.query(q.clone(), links).await?,
+            Self::Days(q) => reader.days(q.clone(), links).await?,
+            Self::Counts(q) => reader.counts(q.clone(), links).await?,
+        })
+    }
+}
+
+async fn read(
+    state: &AppState,
+    routes: &Routes<TimelineRoute>,
+    headers: &HeaderMap,
+    view: View,
+) -> Result<Json<Value>, ApiError> {
+    let service = &state.service;
+    let log = matches!(view, View::Events(_));
+    let (tenant, result) = read_session::read(
+        state,
+        routes,
+        headers,
+        |tenant| async move {
+            Ok(TimelineRoute {
+                reader: service.timeline().reader(tenant).await?,
+                links: Default::default(),
+            })
+        },
+        |route| async move {
+            let tenant = route.reader.tenant();
+            let module_links = service.module_links();
+            let current = module_links.timeline_inputs(tenant);
+            let hint = route.links.lock().ok().and_then(|v| v.clone());
+            // Overlap the scan with the live source check. Discard the entire
+            // page (including counts and cursor) if any source changed.
+            let links = if let Some(ids) = hint {
+                let (links, page) = tokio::join!(current, view.fetch(&route.reader, &ids));
+                let links = links?;
+                if ids == links {
+                    return Ok((tenant, page?));
+                }
+                links
+            } else {
+                current.await?
+            };
+            if let Ok(mut hint) = route.links.lock() {
+                *hint = Some(links.clone());
+            }
+            Ok((tenant, view.fetch(&route.reader, &links).await?))
+        },
+    )
+    .await?;
+    if log {
+        log_call(state, tenant, timeline::FETCH_ENTRIES);
+    }
+    Ok(Json(result))
+}
+
 async fn query(
     State(state): State<AppState>,
-    Tenant(tenant): Tenant,
+    Extension(routes): Extension<Routes<TimelineRoute>>,
+    headers: HeaderMap,
     Json(input): Json<Query>,
 ) -> Result<Json<Value>, ApiError> {
-    let links = state.service.module_links().timeline_inputs(tenant).await?;
-    let result = state
-        .service
-        .timeline()
-        .query(tenant, input, &links)
-        .await?;
-    log_call(&state, tenant, timeline::FETCH_ENTRIES);
-    Ok(Json(result))
+    read(&state, &routes, &headers, View::Events(input)).await
 }
 
 async fn days(
     State(state): State<AppState>,
-    Tenant(tenant): Tenant,
+    Extension(routes): Extension<Routes<TimelineRoute>>,
+    headers: HeaderMap,
     Json(input): Json<DaysQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let links = state.service.module_links().timeline_inputs(tenant).await?;
-    Ok(Json(
-        state.service.timeline().days(tenant, input, &links).await?,
-    ))
+    read(&state, &routes, &headers, View::Days(input)).await
 }
 
 async fn counts(
     State(state): State<AppState>,
-    Tenant(tenant): Tenant,
+    Extension(routes): Extension<Routes<TimelineRoute>>,
+    headers: HeaderMap,
     Json(input): Json<DaysQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let links = state.service.module_links().timeline_inputs(tenant).await?;
-    Ok(Json(
-        state
-            .service
-            .timeline()
-            .counts(tenant, input, &links)
-            .await?,
-    ))
+    read(&state, &routes, &headers, View::Counts(input)).await
 }
-
 async fn create(
     State(state): State<AppState>,
     Tenant(tenant): Tenant,

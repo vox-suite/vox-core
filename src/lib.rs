@@ -7,6 +7,7 @@ pub mod module_links;
 pub mod modules;
 pub mod policy;
 mod provisioning;
+mod read;
 mod records;
 pub mod tasks;
 pub mod timeline;
@@ -222,15 +223,15 @@ impl StorageHost {
     }
 
     async fn storage_edges(&self, tenant: Uuid) -> Result<Vec<TopologyEdge>> {
-        let bindings = self
-            .admin
-            .query_all(stmt(
+        let bindings = crate::read::rows(
+            &self.admin,
+            stmt(
                 "SELECT module, instance_id, grants FROM vox_storage.bindings
              WHERE tenant_id = $1 AND active ORDER BY module, instance_id",
                 [tenant.into()],
-            ))
-            .await
-            .map_err(backend)?;
+            ),
+        )
+        .await?;
         let mut edges = Vec::new();
         for binding in bindings {
             let module: String = column(&binding, "module")?;

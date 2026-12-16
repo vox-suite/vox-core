@@ -33,8 +33,13 @@ mod activity_test;
 mod meeting_mcp;
 #[path = "connector-api/meeting_transcription.rs"]
 mod meeting_transcription;
+#[path = "connector-api/read_session.rs"]
+mod read_session;
 #[path = "connector-api/task_list.rs"]
 mod task_list;
+use axum::{Extension, http::HeaderMap};
+use read_session::Routes;
+use vox_core::meetings::MeetingReader;
 #[path = "connector-api/timeline_api.rs"]
 mod timeline_api;
 #[cfg(test)]
@@ -186,59 +191,104 @@ impl From<ConnectionError> for ApiError {
 
 async fn accounts(
     State(state): State<AppState>,
-    Tenant(tenant): Tenant,
+    Extension(routes): Extension<Routes<Uuid>>,
+    headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    Ok(Json(json!({
-        "providers": state.service.provider_availability(),
-        "accounts": state.service.account_statuses(tenant).await?,
-    })))
+    let service = &state.service;
+    read_session::account(&state, &routes, &headers, |tenant| async move {
+        Ok(Json(json!({
+            "providers": service.provider_availability(),
+            "accounts": service.account_statuses(tenant).await?,
+        })))
+    })
+    .await
 }
 
 async fn connector_runs(
     State(state): State<AppState>,
-    Tenant(tenant): Tenant,
+    Extension(routes): Extension<Routes<Uuid>>,
+    headers: HeaderMap,
     Path(provider): Path<Provider>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    Ok(Json(
-        json!({ "runs": state.service.sync_runs(tenant, provider).await? }),
-    ))
+    let service = &state.service;
+    read_session::account(&state, &routes, &headers, |tenant| async move {
+        Ok(Json(
+            json!({ "runs": service.sync_runs(tenant, provider).await? }),
+        ))
+    })
+    .await
 }
 
 async fn topology(
     State(state): State<AppState>,
-    Tenant(tenant): Tenant,
+    Extension(routes): Extension<Routes<Uuid>>,
+    headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let (snapshot, _) = load_topology(&state, tenant).await?;
-    Ok(Json(snapshot))
+    let (tenant, data) = read_session::account(&state, &routes, &headers, |tenant| {
+        load_topology(&state, tenant)
+    })
+    .await?;
+    Ok(Json(ensure_topology(&state, tenant, data).await?.0))
 }
 
 async fn connections_snapshot(
     State(state): State<AppState>,
-    Tenant(tenant): Tenant,
+    Extension(routes): Extension<Routes<Uuid>>,
+    headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let (accounts, (topology, links)) = tokio::try_join!(
-        async { Ok::<_, ApiError>(state.service.account_statuses(tenant).await?) },
-        load_topology(&state, tenant),
-    )?;
-    Ok(Json(json!({
-        "accounts": accounts,
-        "topology": topology,
-        "module_links": {"links": links},
-    })))
+    let service = &state.service;
+    let app = &state;
+    let (accounts, (tenant, data)) =
+        read_session::account(&state, &routes, &headers, |tenant| async move {
+            tokio::try_join!(
+                async { Ok::<_, ApiError>(service.account_statuses(tenant).await?) },
+                load_topology(app, tenant)
+            )
+        })
+        .await?;
+    let (topology, links) = ensure_topology(&state, tenant, data).await?;
+    Ok(Json(
+        json!({"accounts":accounts,"topology":topology,"module_links":{"links":links}}),
+    ))
 }
 
+type Topology = (serde_json::Value, Vec<vox_core::module_links::ModuleLink>);
+async fn ensure_topology(
+    state: &AppState,
+    tenant: Uuid,
+    data: Option<Topology>,
+) -> Result<Topology, ApiError> {
+    if let Some(data) = data {
+        return Ok(data);
+    }
+    state.service.meetings().instance(tenant).await?;
+    state.service.timeline_instance(tenant).await?;
+    load_topology(state, tenant)
+        .await?
+        .1
+        .ok_or(ApiError(StatusCode::INTERNAL_SERVER_ERROR, "unavailable"))
+}
 async fn load_topology(
     state: &AppState,
     tenant: Uuid,
-) -> Result<(serde_json::Value, Vec<vox_core::module_links::ModuleLink>), ApiError> {
+) -> Result<(Uuid, Option<Topology>), ApiError> {
     let module_links = state.service.module_links();
-    let meeting_instance = state.service.meetings().instance(tenant).await?;
-    let (timeline_instance, contracts, links) = tokio::try_join!(
-        state.service.timeline_instance(tenant),
+    let (storage, contracts, links) = tokio::try_join!(
+        state.service.storage_edges(tenant),
         state.service.connector_contracts(tenant),
-        async { Ok::<_, ConnectionError>(module_links.list(tenant).await?) },
+        async { Ok::<_, ConnectionError>(module_links.list(tenant).await?) }
     )?;
-    let storage = state.service.storage_edges(tenant).await?;
+    let instance = |module: &str| {
+        storage
+            .iter()
+            .find_map(|edge| edge.storage_instance(module))
+    };
+    let (Some(meeting_instance), Some(timeline_instance)) = (
+        instance(vox_core::meetings::MODULE),
+        instance(vox_core::timeline::MODULE),
+    ) else {
+        return Ok((tenant, None));
+    };
     let providers = state.service.provider_availability();
     let (mut modules, mut edges) =
         vox_core::module_catalog(providers, state.agent.is_some(), timeline_instance);
@@ -266,8 +316,11 @@ async fn load_topology(
     edges.extend(storage);
     edges.extend(vox_core::module_links::ModuleLinks::edges(&links));
     Ok((
-        json!({ "coverage": "partial", "modules": modules, "edges": edges }),
-        links,
+        tenant,
+        Some((
+            json!({ "coverage": "partial", "modules": modules, "edges": edges }),
+            links,
+        )),
     ))
 }
 
@@ -286,10 +339,15 @@ async fn save_connector_contract(
 
 async fn list_module_links(
     State(state): State<AppState>,
-    Tenant(tenant): Tenant,
+    Extension(routes): Extension<Routes<Uuid>>,
+    headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let links = state.service.module_links().list(tenant).await?;
-    Ok(Json(json!({"links": links})))
+    let service = &state.service;
+    read_session::account(&state, &routes, &headers, |tenant| async move {
+        let links = service.module_links().list(tenant).await?;
+        Ok(Json(json!({"links": links})))
+    })
+    .await
 }
 
 async fn create_module_link(
@@ -332,9 +390,14 @@ struct VoiceTurn {
 
 async fn get_identity(
     State(state): State<AppState>,
-    Tenant(tenant): Tenant,
+    Extension(routes): Extension<Routes<Uuid>>,
+    headers: HeaderMap,
 ) -> Result<Json<AgentIdentity>, ApiError> {
-    Ok(Json(state.service.agent_identity(tenant).await?))
+    let service = &state.service;
+    read_session::account(&state, &routes, &headers, |tenant| async move {
+        Ok(Json(service.agent_identity(tenant).await?))
+    })
+    .await
 }
 
 async fn save_identity(
@@ -473,9 +536,14 @@ async fn change_task(
 }
 async fn get_meeting_access(
     State(state): State<AppState>,
-    Tenant(tenant): Tenant,
+    Extension(routes): Extension<Routes<Uuid>>,
+    headers: HeaderMap,
 ) -> Result<Json<MeetingAccess>, ApiError> {
-    Ok(Json(state.service.meeting_access(tenant).await?))
+    let service = &state.service;
+    read_session::account(&state, &routes, &headers, |tenant| async move {
+        Ok(Json(service.meeting_access(tenant).await?))
+    })
+    .await
 }
 
 async fn set_meeting_access(
@@ -503,37 +571,47 @@ struct MeetingPage {
 
 async fn list_meetings(
     State(state): State<AppState>,
-    Tenant(tenant): Tenant,
+    Extension(routes): Extension<Routes<MeetingReader>>,
+    headers: HeaderMap,
     Query(page): Query<MeetingPage>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    Ok(Json(
-        state
-            .service
-            .meetings()
-            .search(
-                tenant,
-                page.offset.unwrap_or(0),
-                page.limit.unwrap_or(20),
-                page.search,
-            )
-            .await
-            .map_err(ConnectionError::from)?,
-    ))
+    let service = &state.service;
+    read_session::read(
+        &state,
+        &routes,
+        &headers,
+        |tenant| async move { Ok(service.meetings().reader(tenant).await?) },
+        |reader| async move {
+            Ok(Json(
+                reader
+                    .search(
+                        page.offset.unwrap_or(0),
+                        page.limit.unwrap_or(20),
+                        page.search,
+                    )
+                    .await
+                    .map_err(ConnectionError::from)?,
+            ))
+        },
+    )
+    .await
 }
 
 async fn get_meeting(
     State(state): State<AppState>,
-    Tenant(tenant): Tenant,
+    Extension(routes): Extension<Routes<MeetingReader>>,
+    headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    Ok(Json(
-        state
-            .service
-            .meetings()
-            .get(tenant, id)
-            .await
-            .map_err(ConnectionError::from)?,
-    ))
+    let service = &state.service;
+    read_session::read(
+        &state,
+        &routes,
+        &headers,
+        |tenant| async move { Ok(service.meetings().reader(tenant).await?) },
+        |reader| async move { Ok(Json(reader.get(id).await.map_err(ConnectionError::from)?)) },
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -957,9 +1035,7 @@ fn app(state: AppState) -> Router {
         .route("/v1/connector-accounts/agent/chat", post(agent_chat))
         .route(
             "/v1/connector-accounts/tasks",
-            get(task_list::list)
-                .post(create_task)
-                .layer(axum::Extension(task_list::Routes::default())),
+            get(task_list::list).post(create_task),
         )
         .route(
             "/v1/connector-accounts/tasks/from-meeting/{id}",
@@ -1049,6 +1125,10 @@ fn app(state: AppState) -> Router {
             post(invoke_connector_function).layer(DefaultBodyLimit::max(48 * 1024 * 1024)),
         )
         .layer(middleware::map_response(no_store))
+        .layer(Extension(Routes::<Uuid>::default()))
+        .layer(Extension(Routes::<MeetingReader>::default()))
+        .layer(Extension(Routes::<timeline_api::TimelineRoute>::default()))
+        .layer(Extension(Routes::<vox_core::tasks::TaskReader>::default()))
         .with_state(state)
 }
 

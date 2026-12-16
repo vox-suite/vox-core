@@ -3030,6 +3030,7 @@ dependencies = [
  "ring",
  "rust_decimal",
  "sea-orm",
+ "sea-query-binder",
  "serde",
  "serde_json",
  "sha2",

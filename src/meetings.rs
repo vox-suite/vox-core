@@ -220,6 +220,94 @@ impl Excerpt {
 
 pub struct Meetings<'a>(pub &'a StorageHost);
 
+#[derive(Clone)]
+pub struct MeetingReader(ScopedStorage);
+
+impl MeetingReader {
+    pub fn tenant(&self) -> Uuid {
+        self.0.tenant
+    }
+
+    pub async fn search(&self, offset: u32, limit: u32, search: Option<String>) -> Result<Value> {
+        let search = search
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        if search
+            .as_ref()
+            .is_some_and(|value| value.chars().count() > 200)
+        {
+            return Err(StorageError::Invalid("meeting search is too long".into()));
+        }
+        let scope = &self.0;
+        let rows = scope
+            .read_rows(
+                MODULE,
+                RESOURCE,
+                stmt(
+                    "SELECT * FROM vox_storage.meeting_page($1,$2,$3,$4,$5,$6)",
+                    [
+                        scope.tenant.into(),
+                        scope.instance_id().into(),
+                        scope.generation.into(),
+                        i64::from(limit.clamp(1, 100)).into(),
+                        i64::from(offset).into(),
+                        search.into(),
+                    ],
+                ),
+            )
+            .await?;
+        #[derive(Serialize)]
+        struct SearchResult {
+            #[serde(flatten)]
+            listing: Listing,
+            has_recap: bool,
+        }
+        let values: Vec<SearchResult> = rows
+            .iter()
+            .map(|row| {
+                let listing: String = column(row, "listing")?;
+                Ok(SearchResult {
+                    listing: serde_json::from_str(&listing).map_err(|_| StorageError::Backend)?,
+                    has_recap: column(row, "has_recap")?,
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(json!(values))
+    }
+
+    pub async fn get(&self, id: Uuid) -> Result<Value> {
+        let (_, mut snapshot) = snapshot(&self.0, id).await?.ok_or(StorageError::NotFound)?;
+        if let Some(title) = snapshot["display_title"].as_str() {
+            snapshot["title"] = json!(title);
+        }
+        Ok(snapshot)
+    }
+}
+async fn snapshot(scope: &ScopedStorage, id: Uuid) -> Result<Option<(Uuid, Value)>> {
+    let row = scope
+        .read_rows(
+            MODULE,
+            RESOURCE,
+            stmt(
+                "SELECT * FROM vox_storage.meeting_snapshot($1,$2,$3,$4)",
+                [
+                    scope.tenant.into(),
+                    scope.instance_id().into(),
+                    scope.generation.into(),
+                    id.to_string().into(),
+                ],
+            ),
+        )
+        .await?
+        .pop();
+    row.map(|row| {
+        let snapshot: String = column(&row, "f_snapshot")?;
+        let snapshot = serde_json::from_str(&snapshot).map_err(|_| StorageError::Backend)?;
+        Ok((column(&row, "id")?, snapshot))
+    })
+    .transpose()
+}
+
 impl Meetings<'_> {
     pub async fn initialize(storage: &StorageHost) -> Result<()> {
         let spec = crate::modules::spec(MODULE).ok_or(StorageError::NotFound)?;
@@ -309,7 +397,7 @@ impl Meetings<'_> {
         let lock = self.lock_meeting(tenant, listing.id).await?;
         let snapshot_obj = capture.meeting.as_object_mut().ok_or_else(invalid)?;
         snapshot_obj.remove("display_title");
-        if let Some((_, previous)) = self.saved_snapshot(&scope, tenant, listing.id).await?
+        if let Some((_, previous)) = snapshot(&scope, listing.id).await?
             && let Some(title) = previous["display_title"].as_str()
         {
             listing.title = title.into();
@@ -368,95 +456,18 @@ impl Meetings<'_> {
         limit: u32,
         search: Option<String>,
     ) -> Result<Value> {
-        let search = search
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty());
-        if search
-            .as_ref()
-            .is_some_and(|value| value.chars().count() > 200)
-        {
-            return Err(StorageError::Invalid("meeting search is too long".into()));
-        }
-        let scope = self.scope(tenant).await?;
-        let (tx, table) = scope.read_resource(RESOURCE).await?;
-        let rows = tx
-            .query_all(stmt(
-                format!(
-                    "SELECT f_listing AS listing, f_summary <> '' AS has_recap
-             FROM {table} WHERE tenant_id=$1 AND instance_id=$2 AND deleted_at IS NULL
-               AND ($5::text IS NULL OR strpos(lower(f_listing::jsonb ->> 'title'), lower($5)) > 0)
-             ORDER BY f_created DESC, id DESC LIMIT $3 OFFSET $4"
-                ),
-                [
-                    tenant.into(),
-                    scope.instance_id().into(),
-                    i64::from(limit.clamp(1, 100)).into(),
-                    i64::from(offset).into(),
-                    search.into(),
-                ],
-            ))
+        self.reader(tenant)
+            .await?
+            .search(offset, limit, search)
             .await
-            .map_err(backend)?;
-        tx.commit().await.map_err(backend)?;
-        #[derive(Serialize)]
-        struct SearchResult {
-            #[serde(flatten)]
-            listing: Listing,
-            has_recap: bool,
-        }
-        let values: Vec<SearchResult> = rows
-            .iter()
-            .map(|row| {
-                let listing: String = column(row, "listing")?;
-                Ok(SearchResult {
-                    listing: serde_json::from_str(&listing).map_err(|_| StorageError::Backend)?,
-                    has_recap: column(row, "has_recap")?,
-                })
-            })
-            .collect::<Result<_>>()?;
-        Ok(json!(values))
     }
 
-    async fn saved_snapshot(
-        &self,
-        scope: &ScopedStorage,
-        tenant: Uuid,
-        id: Uuid,
-    ) -> Result<Option<(Uuid, Value)>> {
-        let (tx, table) = scope.read_resource(RESOURCE).await?;
-        let row = tx
-            .query_one(stmt(
-                format!(
-                    "SELECT id, f_snapshot FROM {table}
-             WHERE tenant_id=$1 AND instance_id=$2 AND deleted_at IS NULL AND provider_key=$3"
-                ),
-                [
-                    tenant.into(),
-                    scope.instance_id().into(),
-                    id.to_string().into(),
-                ],
-            ))
-            .await
-            .map_err(backend)?;
-        tx.commit().await.map_err(backend)?;
-        row.map(|row| {
-            let snapshot: String = column(&row, "f_snapshot")?;
-            let snapshot = serde_json::from_str(&snapshot).map_err(|_| StorageError::Backend)?;
-            Ok((column(&row, "id")?, snapshot))
-        })
-        .transpose()
+    pub async fn reader(&self, tenant: Uuid) -> Result<MeetingReader> {
+        Ok(MeetingReader(self.scope(tenant).await?))
     }
 
     pub async fn get(&self, tenant: Uuid, id: Uuid) -> Result<Value> {
-        let scope = self.scope(tenant).await?;
-        let (_, mut snapshot) = self
-            .saved_snapshot(&scope, tenant, id)
-            .await?
-            .ok_or(StorageError::NotFound)?;
-        if let Some(title) = snapshot["display_title"].as_str() {
-            snapshot["title"] = json!(title);
-        }
-        Ok(snapshot)
+        self.reader(tenant).await?.get(id).await
     }
 
     pub async fn rename(&self, tenant: Uuid, id: Uuid, title: &str) -> Result<()> {
@@ -468,10 +479,8 @@ impl Meetings<'_> {
         }
         let scope = self.scope(tenant).await?;
         let lock = self.lock_meeting(tenant, id).await?;
-        let (record_id, mut snapshot) = self
-            .saved_snapshot(&scope, tenant, id)
-            .await?
-            .ok_or(StorageError::NotFound)?;
+        let (record_id, mut snapshot) =
+            snapshot(&scope, id).await?.ok_or(StorageError::NotFound)?;
         let mut record = scope
             .get(RESOURCE, record_id)
             .await?
@@ -921,7 +930,7 @@ mod tests {
         let scope = meetings.scope(owner).await.unwrap();
         meetings.0.revoke(owner, scope.instance_id()).await.unwrap();
         assert!(matches!(
-            meetings.saved_snapshot(&scope, owner, id).await,
+            snapshot(&scope, id).await,
             Err(StorageError::Denied)
         ));
     }

@@ -129,12 +129,12 @@ pub struct ModuleLinks<'a>(pub(crate) &'a StorageHost);
 
 impl ModuleLinks<'_> {
     pub async fn list(&self, tenant: Uuid) -> Result<Vec<ModuleLink>> {
-        let rows = self.0.admin.query_all(stmt(
+        let rows = crate::read::rows(&self.0.admin,stmt(
             "SELECT l.*, b.grants FROM vox_storage.module_links l JOIN vox_storage.bindings b
              ON b.tenant_id = l.tenant_id AND b.instance_id = l.source_instance AND b.module = l.source_module
              WHERE l.tenant_id = $1 AND b.active ORDER BY l.created_at, l.id",
             [tenant.into()],
-        )).await.map_err(backend)?;
+        )).await?;
         let mut links = Vec::new();
         for row in rows {
             let link = link_row(&row)?;

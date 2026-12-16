@@ -38,22 +38,22 @@ impl ConnectionService {
         &self,
         tenant: Uuid,
     ) -> Result<HashMap<String, ConnectorContract>> {
-        self.storage
-            .admin
-            .query_all(crate::stmt(
+        crate::read::rows(
+            &self.storage.admin,
+            crate::stmt(
                 "SELECT module, contract FROM vox_connectors.module_contracts WHERE tenant_id = $1",
                 [tenant.into()],
-            ))
-            .await
-            .map_err(crate::backend)?
-            .into_iter()
-            .map(|row| {
-                let module = crate::column(&row, "module")?;
-                let value: Value = crate::column(&row, "contract")?;
-                let contract = serde_json::from_value(value).map_err(|_| StorageError::Backend)?;
-                Ok((module, contract))
-            })
-            .collect()
+            ),
+        )
+        .await?
+        .into_iter()
+        .map(|row| {
+            let module = crate::column(&row, "module")?;
+            let value: Value = crate::column(&row, "contract")?;
+            let contract = serde_json::from_value(value).map_err(|_| StorageError::Backend)?;
+            Ok((module, contract))
+        })
+        .collect()
     }
 
     pub async fn save_connector_contract(

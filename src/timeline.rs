@@ -1,5 +1,5 @@
 use chrono::{DateTime, Duration, Utc};
-use sea_orm::{ConnectionTrait, DatabaseTransaction, QueryResult, TransactionTrait};
+use sea_orm::{ConnectionTrait, QueryResult, TransactionTrait};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use uuid::{Uuid, uuid};
@@ -8,7 +8,6 @@ use vox_connections::{
     SourceOrder, Storage, StorageError, Update, Upsert,
 };
 
-use crate::policy::Operation;
 use crate::provisioning::{registered, resource_lock};
 use crate::{ScopedStorage, StorageHost, backend, column, stmt};
 
@@ -31,9 +30,6 @@ const GROUP: Uuid = uuid!("2c37ca76-c143-4d7f-a5c2-5e0aef2771f5");
 const EVENT_TYPE: Uuid = uuid!("7bf861d1-5457-43e0-bc29-31c49700302a");
 const CATEGORY: &str = "activity";
 const SCHEMA_VERSION: i32 = 2;
-const VISIBLE: &str = "tenant_id = $1 AND instance_id = $2 AND deleted_at IS NULL
-    AND f_source_withdrawn IS NOT TRUE AND (f_input_link IS NULL OR $3::jsonb ? f_input_link::text)";
-
 pub fn manifest() -> Manifest {
     let fields = [
         ("title", FieldType::Text, true),
@@ -78,7 +74,7 @@ pub fn manifest() -> Manifest {
 
 pub struct Timeline<'a>(&'a StorageHost);
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Query {
     pub start_at: Option<DateTime<Utc>>,
@@ -97,7 +93,7 @@ pub struct Query {
     pub limit: Option<u32>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DaysQuery {
     pub start_at: DateTime<Utc>,
@@ -213,24 +209,6 @@ fn decode_cursor(cursor: &str) -> Result<(DateTime<Utc>, Uuid)> {
     Ok((time, id))
 }
 
-async fn find_instance(db: &impl ConnectionTrait, tenant: Uuid) -> Result<Option<Uuid>> {
-    db.query_one(stmt(
-        "SELECT instance_id FROM vox_storage.bindings WHERE tenant_id = $1 AND module = 'timeline' AND active",
-        [tenant.into()],
-    ))
-    .await.map_err(backend)?
-    .as_ref().map(|row| column(row, "instance_id")).transpose()
-}
-
-async fn read_table(scope: &ScopedStorage) -> Result<(DatabaseTransaction, String)> {
-    let (tx, _) = scope.transaction(Some(RESOURCE), Operation::Read).await?;
-    resource_lock(&tx, MODULE, RESOURCE, true).await?;
-    let resource = registered(&tx, MODULE, RESOURCE)
-        .await?
-        .ok_or(StorageError::NotFound)?;
-    Ok((tx, format!("vox_storage.{}", resource.table())))
-}
-
 impl<'a> Timeline<'a> {
     pub fn new(storage: &'a StorageHost) -> Self {
         Self(storage)
@@ -258,8 +236,12 @@ impl<'a> Timeline<'a> {
     }
 
     async fn scope(&self, tenant: Uuid) -> Result<ScopedStorage> {
-        if let Some(instance) = find_instance(&self.0.admin, tenant).await? {
-            return self.0.open(tenant, instance).await;
+        if let Some(scope) = self
+            .0
+            .active_module_scope(&self.0.admin, tenant, MODULE)
+            .await?
+        {
+            return Ok(scope);
         }
         let tx = self.0.admin.begin().await.map_err(backend)?;
         tx.query_one(stmt(
@@ -268,11 +250,14 @@ impl<'a> Timeline<'a> {
         ))
         .await
         .map_err(backend)?;
-        if let Some(instance) = find_instance(&tx, tenant).await? {
+        if let Some(scope) = self.0.active_module_scope(&tx, tenant, MODULE).await? {
             tx.commit().await.map_err(backend)?;
-            return self.0.open(tenant, instance).await;
+            return Ok(scope);
         }
-        let scope = self.0.grant_installed_module_in(&tx, tenant, MODULE).await?;
+        let scope = self
+            .0
+            .grant_installed_module_in(&tx, tenant, MODULE)
+            .await?;
         tx.commit().await.map_err(backend)?;
         Ok(scope)
     }
@@ -290,7 +275,44 @@ impl<'a> Timeline<'a> {
         }])
     }
 
+    pub async fn reader(&self, tenant: Uuid) -> Result<TimelineReader> {
+        Ok(TimelineReader(self.scope(tenant).await?))
+    }
+
     pub async fn query(&self, tenant: Uuid, input: Query, allowed_links: &[Uuid]) -> Result<Value> {
+        self.reader(tenant).await?.query(input, allowed_links).await
+    }
+
+    pub async fn days(
+        &self,
+        tenant: Uuid,
+        input: DaysQuery,
+        allowed_links: &[Uuid],
+    ) -> Result<Value> {
+        self.reader(tenant).await?.days(input, allowed_links).await
+    }
+
+    pub async fn counts(
+        &self,
+        tenant: Uuid,
+        input: DaysQuery,
+        allowed_links: &[Uuid],
+    ) -> Result<Value> {
+        self.reader(tenant)
+            .await?
+            .counts(input, allowed_links)
+            .await
+    }
+}
+
+#[derive(Clone)]
+pub struct TimelineReader(ScopedStorage);
+
+impl TimelineReader {
+    pub fn tenant(&self) -> Uuid {
+        self.0.tenant
+    }
+    pub async fn query(&self, input: Query, allowed_links: &[Uuid]) -> Result<Value> {
         let limit = input.limit.unwrap_or(30);
         if !(1..=100).contains(&limit) || input.search.as_ref().is_some_and(|term| term.len() > 500)
         {
@@ -300,7 +322,9 @@ impl<'a> Timeline<'a> {
             checked_times(start, input.end_at)?;
         }
         if input.source.as_ref().is_some_and(|source| {
-            source != MODULE && source != crate::meetings::MODULE && crate::connections::Provider::for_module(source).is_none()
+            source != MODULE
+                && source != crate::meetings::MODULE
+                && crate::connections::Provider::for_module(source).is_none()
         }) {
             return Err(invalid("unknown Timeline source"));
         }
@@ -322,29 +346,17 @@ impl<'a> Timeline<'a> {
             .map(decode_cursor)
             .transpose()?
             .map_or((None, None), |(time, id)| (Some(time), Some(id)));
-        let scope = self.scope(tenant).await?;
-        let (tx, table) = read_table(&scope).await?;
-        let mut rows = tx.query_all(stmt(
-            format!("SELECT id, revision, created_at, updated_at, f_title, f_summary, f_occurred_at,
-                f_ended_at, f_time_precision, f_source_timezone, f_content_json, f_input_link,
-                f_source_module, f_source_record FROM {table} WHERE {VISIBLE}
-                AND ($4::timestamptz IS NULL OR f_occurred_at >= $4)
-                AND ($5::timestamptz IS NULL OR f_occurred_at < $5)
-                AND ($6::timestamptz IS NULL OR (f_occurred_at, id) < ($6, $7::uuid))
-                AND ($8::text IS NULL OR strpos(lower(concat_ws(' ', f_title, f_summary, f_content_json)), lower($8)) > 0)
-                AND (NOT $9::bool OR f_content_json::jsonb ? 'amount')
-                AND ($10::text IS NULL OR lower(f_content_json::jsonb ->> 'merchant') = lower($10))
-                AND ($11::text IS NULL OR lower(f_content_json::jsonb ->> 'category') = lower($11))
-                AND ($12::text IS NULL OR COALESCE(f_source_module, 'timeline') = $12)
-                ORDER BY f_occurred_at DESC, id DESC LIMIT $13"),
+        let scope = &self.0;
+        let tenant = scope.tenant;
+        let mut rows = scope.read_rows(MODULE,RESOURCE,stmt(
+            "SELECT * FROM vox_storage.timeline_page($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)",
             [
-                tenant.into(), scope.instance_id().into(), json!(allowed_links).into(),
+                tenant.into(),scope.instance_id().into(),scope.generation.into(),json!(allowed_links).into(),
                 input.start_at.into(), input.end_at.into(), before.into(), before_id.into(),
                 input.search.into(), input.spending_only.unwrap_or(false).into(), input.merchant.into(),
                 input.category.into(), input.source.into(), (i64::from(limit) + 1).into(),
             ],
-        )).await.map_err(backend)?;
-        tx.commit().await.map_err(backend)?;
+        )).await?;
         let has_next = rows.len() > limit as usize;
         rows.truncate(limit as usize);
         let mut next_cursor = None;
@@ -361,12 +373,7 @@ impl<'a> Timeline<'a> {
         Ok(json!({ "events": events, "next_cursor": next_cursor }))
     }
 
-    pub async fn days(
-        &self,
-        tenant: Uuid,
-        input: DaysQuery,
-        allowed_links: &[Uuid],
-    ) -> Result<Value> {
+    pub async fn days(&self, input: DaysQuery, allowed_links: &[Uuid]) -> Result<Value> {
         if input.start_at >= input.end_at
             || input.end_at - input.start_at > Duration::days(367)
             || input.timezone.len() > 64
@@ -376,48 +383,29 @@ impl<'a> Timeline<'a> {
         if !scope_filter(None, input.group_value.as_deref(), None, None) {
             return Ok(json!({ "revision": 0, "days": [] }));
         }
-        let scope = self.scope(tenant).await?;
-        let (tx, table) = read_table(&scope).await?;
-        if tx
-            .query_one(stmt(
-                "SELECT name FROM pg_timezone_names WHERE name = $1",
-                [input.timezone.clone().into()],
-            ))
-            .await
-            .map_err(backend)?
-            .is_none()
-        {
-            return Err(invalid("unknown Timeline timezone"));
-        }
-        let rows = tx
-            .query_all(stmt(
-                format!(
-                    "SELECT days.*, COALESCE((extract(epoch FROM latest.recorded_at) * 1000000)::bigint, 0) AS global_revision
-                     FROM (SELECT 1) base
-                     LEFT JOIN (
-                         SELECT recorded_at FROM vox_storage.changes
-                         WHERE tenant_id = $1 AND instance_id = $2 AND recorded_at IS NOT NULL
-                         ORDER BY recorded_at DESC LIMIT 1
-                     ) latest ON true
-                     LEFT JOIN (
-                         SELECT (f_occurred_at AT TIME ZONE $6)::date::text AS day, count(*) AS count,
-                                md5(string_agg(id::text || ':' || revision::text, ',' ORDER BY id)) AS rev
-                         FROM {table} WHERE {VISIBLE} AND f_occurred_at >= $4 AND f_occurred_at < $5
-                         GROUP BY 1
-                     ) days ON true ORDER BY days.day"
+        let scope = &self.0;
+        let rows = scope
+            .read_rows(
+                MODULE,
+                RESOURCE,
+                stmt(
+                    "SELECT * FROM vox_storage.timeline_days($1,$2,$3,$4,$5,$6,$7)",
+                    [
+                        scope.tenant.into(),
+                        scope.instance_id().into(),
+                        scope.generation.into(),
+                        json!(allowed_links).into(),
+                        input.start_at.into(),
+                        input.end_at.into(),
+                        input.timezone.into(),
+                    ],
                 ),
-                [
-                    tenant.into(),
-                    scope.instance_id().into(),
-                    json!(allowed_links).into(),
-                    input.start_at.into(),
-                    input.end_at.into(),
-                    input.timezone.into(),
-                ],
-            ))
+            )
             .await
-            .map_err(backend)?;
-        tx.commit().await.map_err(backend)?;
+            .map_err(|error| match error {
+                StorageError::Invalid(_) => invalid("unknown Timeline timezone"),
+                other => other,
+            })?;
         let revision: i64 = column(
             rows.first().ok_or(StorageError::Backend)?,
             "global_revision",
@@ -435,13 +423,8 @@ impl<'a> Timeline<'a> {
         Ok(json!({ "revision": revision, "days": days }))
     }
 
-    pub async fn counts(
-        &self,
-        tenant: Uuid,
-        input: DaysQuery,
-        allowed_links: &[Uuid],
-    ) -> Result<Value> {
-        let summary = self.days(tenant, input, allowed_links).await?;
+    pub async fn counts(&self, input: DaysQuery, allowed_links: &[Uuid]) -> Result<Value> {
+        let summary = self.days(input, allowed_links).await?;
         let rows = summary["days"].as_array().ok_or(StorageError::Backend)?;
         Ok(json!(
             rows.iter()
@@ -451,7 +434,9 @@ impl<'a> Timeline<'a> {
                 .collect::<Vec<_>>()
         ))
     }
+}
 
+impl Timeline<'_> {
     pub async fn create(&self, tenant: Uuid, input: CreateEvent) -> Result<Value> {
         if !scope_filter(
             input.group_id,
@@ -539,7 +524,10 @@ impl<'a> Timeline<'a> {
             record.data.insert("ended_at".into(), json!(end));
         }
         if let Some(fields) = input.content_fields {
-            let current = record.data.get("content_json").and_then(Value::as_str)
+            let current = record
+                .data
+                .get("content_json")
+                .and_then(Value::as_str)
                 .ok_or(StorageError::Backend)?;
             let mut content: serde_json::Map<String, Value> =
                 serde_json::from_str(current).map_err(|_| StorageError::Backend)?;
@@ -871,6 +859,23 @@ mod tests {
         let day = timeline.days(tenant, summaries(), &[link]).await.unwrap();
         assert_eq!(day["days"][0]["count"], 2);
         assert_eq!(day["days"][0]["day"], "2026-12-08");
+        let reader = timeline.reader(tenant).await.unwrap();
+        assert_eq!(
+            reader.counts(summaries(), &[link]).await.unwrap()[0]["count"],
+            2
+        );
+        assert_eq!(
+            reader.counts(summaries(), &[]).await.unwrap()[0]["count"],
+            1
+        );
+        let invalid_zone = DaysQuery {
+            timezone: "Invalid/Zone".into(),
+            ..summaries()
+        };
+        assert!(matches!(
+            reader.days(invalid_zone, &[]).await,
+            Err(StorageError::Invalid(_))
+        ));
         let revoked = timeline.days(tenant, summaries(), &[]).await.unwrap();
         assert_eq!(revoked["days"][0]["count"], 1);
         assert_ne!(day["days"][0]["rev"], revoked["days"][0]["rev"]);
@@ -910,5 +915,19 @@ mod tests {
             timeline.query(tenant, Query::default(), &[]).await.unwrap()["events"],
             json!([])
         );
+        assert_eq!(reader.counts(summaries(), &[]).await.unwrap(), json!([]));
+        timeline
+            .0
+            .revoke(tenant, reader.0.instance_id())
+            .await
+            .unwrap();
+        assert!(matches!(
+            reader.days(summaries(), &[]).await,
+            Err(StorageError::Denied)
+        ));
+        assert!(matches!(
+            reader.query(Query::default(), &[]).await,
+            Err(StorageError::Denied)
+        ));
     }
 }

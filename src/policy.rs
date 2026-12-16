@@ -32,6 +32,11 @@ pub struct TopologyEdge {
 }
 
 impl TopologyEdge {
+    pub fn storage_instance(&self, module: &str) -> Option<Uuid> {
+        self.instance_id
+            .filter(|_| self.kind == "storage" && self.from == module)
+    }
+
     pub fn allowed_by_contract(
         &self,
         contracts: &std::collections::HashMap<String, crate::connections::ConnectorContract>,

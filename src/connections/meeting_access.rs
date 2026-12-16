@@ -42,15 +42,15 @@ impl ConnectionService {
         Ok(crate::column(&row, "day")?)
     }
     pub async fn meeting_access(&self, tenant: Uuid) -> Result<MeetingAccess> {
-        let row = self
-            .storage
-            .admin
-            .query_one(crate::stmt(
+        let row = crate::read::rows(
+            &self.storage.admin,
+            crate::stmt(
                 "SELECT summary, transcript FROM vox_connectors.meeting_access WHERE tenant_id=$1",
                 [tenant.into()],
-            ))
-            .await
-            .map_err(crate::backend)?;
+            ),
+        )
+        .await?
+        .pop();
         match row {
             Some(row) => Ok(MeetingAccess {
                 summary: crate::column(&row, "summary")?,

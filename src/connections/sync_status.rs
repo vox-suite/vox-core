@@ -98,7 +98,7 @@ impl ConnectionService {
     }
 
     pub async fn account_statuses(&self, tenant: Uuid) -> Result<Vec<AccountStatus>> {
-        let rows = self.storage.admin.query_all(stmt(
+        let rows = crate::read::rows(&self.storage.admin,stmt(
             "SELECT a.instance_id, a.provider, a.account_id, a.display_name, a.sync_counts, a.last_attempt_at, a.last_synced_at,
              latest.id AS last_record_change_id, latest.recorded_at AS last_record_change_at,
              CASE WHEN a.sync_state = 'running' AND a.sync_deadline <= now() THEN 'failed' ELSE a.sync_state END AS sync_state,
@@ -111,7 +111,7 @@ impl ConnectionService {
              ) latest ON true
              WHERE a.tenant_id = $1 AND b.active ORDER BY a.provider, a.account_id",
             [tenant.into()],
-        )).await.map_err(backend)?;
+        )).await?;
         rows.iter()
             .map(|row| {
                 let counts: Option<serde_json::Value> = column(row, "sync_counts")?;
