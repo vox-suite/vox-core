@@ -35,6 +35,9 @@ fn decode(text: &str, length: u64) -> Result<Vec<Segment>, Error> {
     if turns.len() > 150 {
         return Err(Error::Provider);
     }
+    // Silent clips can contain a blank placeholder at the clip boundary.
+    // It carries no speech and must not invalidate other turns.
+    turns.retain(|turn| !turn.text.trim().is_empty());
     for turn in &mut turns {
         // Gemini sometimes rounds both boundaries to the same millisecond.
         // Keep the speech and use the smallest interval inside the clip.
@@ -45,7 +48,6 @@ fn decode(text: &str, length: u64) -> Result<Vec<Segment>, Error> {
         if turn.start_ms < last
             || turn.end_ms <= turn.start_ms
             || turn.end_ms > length
-            || turn.text.trim().is_empty()
             || turn.text.len() > 4000
         {
             return Err(Error::Provider);
@@ -145,12 +147,27 @@ mod tests {
     }
 
     #[test]
+    fn skips_empty_placeholders_on_silent_and_mixed_clips() {
+        let empty = json!({"start_ms":29990,"end_ms":29990,"text":""});
+        let blank = json!({"start_ms":29999,"end_ms":29999,"text":"  "});
+        assert!(
+            decode(&json!([empty, blank]).to_string(), 30000)
+                .unwrap()
+                .is_empty()
+        );
+        let spoken = json!({"start_ms":100,"end_ms":900,"text":"kal deploy"});
+        let turns = decode(&json!([spoken, empty]).to_string(), 30000).unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].text, "kal deploy");
+        assert_eq!((turns[0].start_ms, turns[0].end_ms), (100, 900));
+    }
+
+    #[test]
     fn validates_native_hinglish_and_clip_bounds() {
         for (text, end, valid) in [
             ("kal deploy karenge", 500, true),
             ("कल deploy", 500, false),
             ("test", 501, false),
-            ("", 200, false),
         ] {
             assert_eq!(
                 decode(
