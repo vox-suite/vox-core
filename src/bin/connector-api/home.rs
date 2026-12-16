@@ -47,6 +47,57 @@ struct Plan {
     layout: Layout,
     items: Vec<Block>,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Selection {
+    layout: Layout,
+    items: Vec<String>,
+}
+
+fn choices(facts: &[Fact]) -> std::collections::BTreeMap<String, Block> {
+    let mut options = std::collections::BTreeMap::new();
+    for (fact, data) in facts.iter().enumerate() {
+        let mut add = |name, component| {
+            options.insert(format!("{name}_{fact}"), Block { fact, component });
+        };
+        if data.at.is_some() {
+            add("agenda", Component::Agenda);
+        } else {
+            add("stat", Component::Stat);
+            if data.bins.is_some() {
+                add("bars", Component::Bars);
+            }
+        }
+    }
+    options
+}
+
+impl Selection {
+    fn resolve(
+        self,
+        options: &std::collections::BTreeMap<String, Block>,
+        facts: &[Fact],
+    ) -> Option<Plan> {
+        if !(1..=3).contains(&self.items.len()) {
+            return None;
+        }
+        let mut seen = HashSet::new();
+        let mut items = Vec::new();
+        for key in self.items {
+            let item = options.get(&key)?;
+            // Two display styles can refer to one fact. Keep the first choice.
+            if seen.insert(item.fact) {
+                items.push(item.clone());
+            }
+        }
+        Plan {
+            layout: self.layout,
+            items,
+        }
+        .validate(facts)
+    }
+}
+
 impl Plan {
     fn validate(self, facts: &[Fact]) -> Option<Self> {
         let mut seen = HashSet::new();
@@ -135,12 +186,13 @@ impl Planner {
     }
     async fn generate(&self, signature: &Value, facts: &[Fact]) -> Option<Plan> {
         let _slot = self.slots.try_acquire().ok()?;
+        let options = choices(facts);
         let prompt = format!(
-            "Design a personal Home strip. Choose 1-3 distinct facts in importance order. No required sources. \
-             Prefer imminent plans, meaningful patterns and actionable exceptions. Skip noise. \
+            "Design a personal Home strip. Return 1-3 distinct highlights in importance order. \
+             Prefer imminent plans, meaningful patterns and actionable exceptions. No required sources. \
              Use row for peers, lead to emphasize first or stack for an agenda. \
-             Use agenda only and always for next, bars only for events, stat for other counts or events. \
-             Zero-based rows [source,measure,value,today's six four-hour counts,next UTC minute]. \
+             Pick allowed component_index keys only, one per zero-based index. \
+             Rows [source,measure,value,six four-hour counts,next UTC minute]. \
              Minutes and events are today so far, upcoming and due are next 24h. Now UTC minute {}. Rows: {}",
             Utc::now().timestamp() / 60,
             signature
@@ -149,13 +201,9 @@ impl Planner {
             "type":"object", "required":["layout","items"],
             "properties":{
                 "layout":{"type":"string","enum":["row","lead","stack"]},
-                "items":{"type":"array","minItems":1,"maxItems":3,"items":{
-                    "type":"object","required":["fact","component"],
-                    "properties":{
-                        "fact":{"type":"integer","minimum":0,"maximum":facts.len()-1},
-                        "component":{"type":"string","enum":["stat","bars","agenda"]}
-                    }
-                }}
+                "items":{"type":"array","minItems":1,"maxItems":facts.len().min(3),
+                    "items":{"type":"string","enum":options.keys().collect::<Vec<_>>()}
+                }
             }
         });
         let response: Value = self
@@ -182,7 +230,9 @@ impl Planner {
         let text = response
             .pointer("/candidates/0/content/parts/0/text")?
             .as_str()?;
-        serde_json::from_str::<Plan>(text).ok()?.validate(facts)
+        serde_json::from_str::<Selection>(text)
+            .ok()?
+            .resolve(&options, facts)
     }
     async fn select(&self, tenant: Uuid, facts: &[Fact]) -> Option<Plan> {
         if facts.is_empty() || self.key.is_none() {
@@ -305,6 +355,32 @@ mod tests {
         assert!(Plan::fallback(&facts).validate(&facts).is_some());
     }
 
+    #[test]
+    fn counts_never_offer_agenda_and_two_styles_cannot_repeat_a_fact() {
+        let mut facts = sample();
+        facts[0].measure = Measure::Suggested;
+        facts[0].at = None;
+        facts[0].title = None;
+        let options = choices(&facts);
+        assert!(!options.contains_key("agenda_0"));
+        assert!(
+            Selection {
+                layout: Layout::Lead,
+                items: vec!["agenda_0".into()]
+            }
+            .resolve(&options, &facts)
+            .is_none()
+        );
+        let plan = Selection {
+            layout: Layout::Row,
+            items: vec!["stat_0".into(), "bars_1".into(), "stat_1".into()],
+        }
+        .resolve(&options, &facts)
+        .unwrap();
+        assert_eq!(plan.items.len(), 2);
+        assert!(matches!(plan.items[1].component, Component::Bars));
+    }
+
     #[tokio::test]
     async fn coalesces_calls_scopes_cache_and_sends_only_facts() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -319,7 +395,13 @@ mod tests {
             async move {
                 assert!(!body.to_string().contains("Private planning session"));
                 assert_eq!(body["generationConfig"]["maxOutputTokens"],180);
-                let plan=json!({"layout":"lead","items":[{"component":"bars","fact":1},{"component":"agenda","fact":0}]});
+                let keys=&body["generationConfig"]["responseJsonSchema"]["properties"]["items"]["items"]["enum"];
+                let plan=if keys.as_array().unwrap().len()==3 {
+                    assert_eq!(keys,&json!(["agenda_0","bars_1","stat_1"]));
+                    json!({"layout":"lead","items":["bars_1","agenda_0"]})
+                } else {
+                    json!({"layout":"lead","items":["bars_0","agenda_0"]})
+                };
                 Json(json!({"candidates":[{"content":{"parts":[{"text":plan.to_string()}]}}]}))
             }
         }));
