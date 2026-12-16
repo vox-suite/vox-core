@@ -14,6 +14,10 @@ pub struct Subtask {
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Checklist {
     pub(super) steps: Vec<Subtask>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) remaining_minutes: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) effort_sources: Option<Vec<String>>,
     pub(super) fingerprint: String,
 }
 
@@ -56,8 +60,24 @@ impl Checklist {
         });
         Ok(())
     }
+    pub(super) fn invalidate_auto(&mut self) -> bool {
+        if self.effort_sources.take().is_some() {
+            self.remaining_minutes = None;
+            true
+        } else {
+            false
+        }
+    }
     pub(super) fn edit(&mut self, change: Change) -> Result<()> {
+        self.invalidate_auto();
         match change {
+            Change::RemainingMinutes(value) => {
+                if value == Some(0) {
+                    return Err(StorageError::Invalid("expected positive minutes".into()));
+                }
+                self.remaining_minutes = value;
+                Ok(())
+            }
             Change::AddSubtask(text) => self.add(&text, true),
             Change::Subtask { id, done } => {
                 let step = self
@@ -260,6 +280,7 @@ impl Tasks<'_> {
                     if list.fingerprint != t.fingerprint || row.data["state"] != t.state {
                         continue;
                     }
+                    list.invalidate_auto();
                     list.merge(&proposal, &source.context);
                     list.fingerprint = fingerprint;
                     row.data.insert("checklist".into(), json!(list.encode()));

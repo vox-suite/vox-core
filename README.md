@@ -186,3 +186,9 @@ Apply the task checklist migration before running Core. Configure the Vox agent 
 - A successful DevRev account sync or assigned-work read schedules planning. An authenticated MCP client can also call `sync_devrev_tasks` at `POST /v1/mcp/devrev` with the linked account's `instance_id`. Sync must be enabled. Vox checks the 12 most recently modified assigned issues and tickets and up to five timeline entries per item. New suggestions require open work modified within 14 days.
 - Vox sends selected work details and comments to the configured model. Each source has a stable task key. A changed source can add steps or mark an existing step done using a supporting quote. Manual checkbox choices take precedence. The user controls the parent task's status.
 - Submit `{"add_subtask":"Notify QA"}` or `{"subtask":{"id":"<step UUID>","done":true}}` to `POST /v1/connector-accounts/tasks/{id}`. Each task supports up to 24 steps.
+
+## Task effort
+
+Core estimates remaining hands-on time for new suggested and confirmed tasks after task writes. Loading Tasks schedules a background pass for existing gaps. The account's configured Vox agent receives batches of up to eight tasks with relevant examples from the same account. Completed tasks and user-provided estimates are context, never measured work time. Where allowed, Core adds linked meeting summary excerpts and matching stored DevRev work. It does not read meeting transcripts for estimation.
+
+The task response exposes `remaining_minutes` and `effort_sources`. A nonempty source list marks a Vox estimate. Posting `{"remaining_minutes":45}` pins a manual estimate, and `{"remaining_minutes":null}` returns to automatic mode. Editing a checklist or description invalidates automatic estimates. Manual estimates survive replanning. Updates use revision checks to preserve changes made while the model was running.

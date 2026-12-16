@@ -1267,6 +1267,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .with_more_providers(google, gmail, devrev)
             .with_activity_providers(github::Client::new()?, steam),
     );
+    service.watch_task_effort();
     tokio::spawn(Arc::clone(&service).poll_daily_connectors());
     tokio::spawn(Arc::clone(&service).poll_module_links());
     let transcriber = env::var("ASSEMBLY_AI_API_KEY")

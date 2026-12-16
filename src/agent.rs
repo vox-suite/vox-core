@@ -1129,6 +1129,88 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "isolated Postgres"]
+    async fn task_effort_uses_related_data_and_never_overwrites_user_estimates() {
+        use crate::tasks::{Change, Create, Tasks, effort::Evidence};
+        let db = crate::StorageHost::connect(
+            &env::var("VOX_TEST_ADMIN_URL").unwrap(),
+            &env::var("VOX_TEST_RUNTIME_URL").unwrap(),
+        )
+        .await
+        .unwrap();
+        Tasks::initialize(&db).await.unwrap();
+        let tenant = Uuid::new_v4();
+        let tasks = Tasks::from_host(&db);
+        for title in ["Fix portal cache", "Fix portal cache tests"] {
+            tasks
+                .create(
+                    tenant,
+                    Create {
+                        request_id: Uuid::new_v4(),
+                        title: title.into(),
+                        description: None,
+                        due: chrono::Utc::now() + chrono::Duration::days(1),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let first = tasks.list(tenant).await.unwrap()[0].id;
+        tasks
+            .apply_change(tenant, first, Change::RemainingMinutes(Some(60)))
+            .await
+            .unwrap();
+        tasks.change(tenant, first, "done").await.unwrap();
+        let (agent,model,server)=mock_model([json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":json!({"estimates":[{"index":0,"minutes":45}]}).to_string()}}]})]).await;
+        let evidence = [
+            Evidence {
+                origin: "DevRev",
+                text: "Portal cache issue with test coverage".into(),
+                linked: None,
+            },
+            Evidence {
+                origin: "DevRev",
+                text: "Unrelated secret".into(),
+                linked: None,
+            },
+        ];
+        let before = tasks.list(tenant).await.unwrap();
+        assert_eq!(
+            tasks
+                .estimate(tenant, &agent, &before, &evidence)
+                .await
+                .unwrap(),
+            1
+        );
+        let rows = tasks.list(tenant).await.unwrap();
+        let t = rows.iter().find(|t| t.id != first).unwrap();
+        assert_eq!(t.remaining_minutes, Some(45));
+        assert_eq!(
+            json!(t.effort_sources),
+            json!(["Task details", "Related tasks", "DevRev"])
+        );
+        let sent = model.lock().unwrap().requests[0].to_string();
+        assert!(!sent.contains("Unrelated secret") && sent.contains("manual_minutes"));
+        tasks
+            .apply_change(tenant, t.id, Change::RemainingMinutes(Some(15)))
+            .await
+            .unwrap();
+        assert_eq!(
+            tasks
+                .estimate(tenant, &agent, &before, &evidence)
+                .await
+                .unwrap(),
+            0
+        );
+        let after = tasks.list(tenant).await.unwrap();
+        let updated = after.iter().find(|r| r.id == t.id).unwrap();
+        assert_eq!(updated.remaining_minutes, Some(15));
+        assert!(updated.effort_sources.is_none());
+        assert_eq!(model.lock().unwrap().requests.len(), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    #[ignore = "isolated Postgres"]
     async fn task_planner_keeps_one_parent_and_respects_manual_steps() {
         use crate::tasks::{Change, Tasks, plans::Source};
         let db = crate::StorageHost::connect(

@@ -4,6 +4,7 @@ mod credentials;
 mod daily;
 pub mod desktop_voice;
 mod dispatch;
+mod effort;
 mod functions;
 pub mod meeting_access;
 mod oauth_link;
@@ -206,6 +207,7 @@ pub struct ConnectionService {
     google: Option<(google::Client, url::Url)>,
     gmail_enabled: bool,
     task_agent: Option<Arc<crate::agent::Agent>>,
+    estimating: std::sync::Mutex<std::collections::HashSet<Uuid>>,
     devrev: Option<devrev::Client>,
     github: Option<github::Client>,
     steam: Option<(steam::Client, url::Url)>,
@@ -291,6 +293,7 @@ impl ConnectionService {
             gmail_enabled: false,
             devrev: None,
             task_agent: None,
+            estimating: Default::default(),
             github: None,
             steam: None,
         })

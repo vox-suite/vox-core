@@ -1,4 +1,5 @@
 //! Account-owned tasks. Unaccepted suggestions expire at read and transition time.
+pub(crate) mod effort;
 pub(crate) mod plans;
 use crate::{ScopedStorage, StorageHost, backend, column, stmt};
 use chrono::{DateTime, Duration, Utc};
@@ -109,6 +110,8 @@ pub fn spec() -> ModuleSpec {
 pub struct Task {
     pub schema_version: u8,
     pub subtasks: Vec<Subtask>,
+    pub remaining_minutes: Option<u16>,
+    pub effort_sources: Option<Vec<String>>,
     #[serde(skip)]
     pub(crate) source_key: String,
     #[serde(skip)]
@@ -140,6 +143,7 @@ pub enum Change {
     Description(String),
     FillDescription(String),
     AddSubtask(String),
+    RemainingMinutes(Option<u16>),
     Subtask { id: Uuid, done: bool },
 }
 
@@ -331,6 +335,8 @@ impl<'a> Tasks<'a> {
                     source_key: column::<Option<String>>(r, "provider_key")?.unwrap_or_default(),
                     fingerprint: plan.fingerprint,
                     subtasks: plan.steps,
+                    remaining_minutes: plan.remaining_minutes,
+                    effort_sources: plan.effort_sources,
                     created_at: column(r, "created_at")?,
                     description: column(r, "f_description")?,
                     assignee: "me",
@@ -443,8 +449,16 @@ impl<'a> Tasks<'a> {
             .get(RESOURCE, id)
             .await?
             .ok_or(StorageError::NotFound)?;
+        if matches!(change, Change::Description(_) | Change::FillDescription(_)) {
+            let mut plan = Checklist::decode(row.data.get("checklist").and_then(Value::as_str))?;
+            if plan.invalidate_auto() {
+                row.data.insert("checklist".into(), json!(plan.encode()));
+            }
+        }
         match change {
-            edit @ (Change::AddSubtask(_) | Change::Subtask { .. }) => {
+            edit @ (Change::RemainingMinutes(_)
+            | Change::AddSubtask(_)
+            | Change::Subtask { .. }) => {
                 let mut plan =
                     Checklist::decode(row.data.get("checklist").and_then(Value::as_str))?;
                 plan.edit(edit)?;
@@ -670,11 +684,26 @@ mod tests {
             (now + Duration::days(7)).timestamp_millis()
         );
         assert!(tasks.change(other, first[0].id, "confirmed").await.is_err());
+        assert_eq!(first[0].remaining_minutes, None);
+        tasks
+            .apply_change(
+                owner,
+                first[0].id,
+                serde_json::from_value(json!({"remaining_minutes":90})).unwrap(),
+            )
+            .await
+            .unwrap();
         tasks.change(owner, first[0].id, "confirmed").await.unwrap();
         tasks.follow_up(owner, &m).await.unwrap();
         let after = tasks.list(owner).await.unwrap();
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].state, "confirmed");
+        assert_eq!(after[0].remaining_minutes, Some(90));
+        tasks
+            .apply_change(owner, first[0].id, Change::RemainingMinutes(None))
+            .await
+            .unwrap();
+        assert_eq!(tasks.list(owner).await.unwrap()[0].remaining_minutes, None);
         assert_eq!(after[0].created_at, first[0].created_at);
         assert_eq!(after[0].description.as_deref(), Some("New details"));
         let mut review = m.clone();

@@ -13,7 +13,13 @@ pub(super) async fn list(
         &routes,
         &headers,
         |id| async move { Ok(service.tasks().reader(id).await?) },
-        |reader| async move { Ok(Json(reader.list().await?)) },
+        |reader| async move {
+            let tasks = reader.list().await?;
+            if tasks.iter().any(Task::needs_estimate) {
+                service.schedule_effort(reader.tenant());
+            }
+            Ok(Json(tasks))
+        },
     )
     .await
 }
