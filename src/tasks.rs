@@ -232,7 +232,14 @@ impl<'a> Tasks<'a> {
         if title.is_empty() || title.chars().count() > 500 || title.chars().any(char::is_control) {
             return Err(StorageError::Invalid("invalid task title".into()));
         }
-        let data = json!({"title":title,"state":if origin=="manual"{"confirmed"}else{"suggested"},"due":due.to_rfc3339(),"origin":origin,"meeting":meeting.map(|id|id.to_string()).unwrap_or_default(),"estimate":if estimated{"yes"}else{"no"}});
+        let data = json!({
+            "title": title,
+            "state": if origin == "manual" { "confirmed" } else { "suggested" },
+            "due": due.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+            "origin": origin,
+            "meeting": meeting.map(|id| id.to_string()).unwrap_or_default(),
+            "estimate": if estimated { "yes" } else { "no" },
+        });
         let saved = self
             .scope(tenant)
             .await?
@@ -472,7 +479,7 @@ mod tests {
         let owner = Uuid::new_v4();
         let scope = tasks.scope(owner).await.unwrap();
         assert!(tasks.list(owner).await.unwrap().is_empty());
-        let now = Utc::now();
+        let now = DateTime::from_timestamp(1_800_000_000, 123_456_789).unwrap();
         for days in [3, 1] {
             tasks
                 .create(
@@ -489,6 +496,7 @@ mod tests {
         let rows = tasks.list(owner).await.unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].title, "Day 1");
+        assert_eq!(rows[0].due.timestamp_subsec_nanos(), 123_456_000);
         assert!(tasks.list(Uuid::new_v4()).await.unwrap().is_empty());
         db.revoke(owner, scope.instance_id()).await.unwrap();
         assert!(matches!(
