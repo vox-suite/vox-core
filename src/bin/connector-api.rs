@@ -533,7 +533,7 @@ async fn change_task(
     Path(id): Path<Uuid>,
     Json(c): Json<vox_core::tasks::Change>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    state.service.tasks().change(t, id, &c.state).await?;
+    state.service.tasks().apply_change(t, id, c).await?;
     Ok(Json(json!({"ok":true})))
 }
 async fn get_meeting_access(

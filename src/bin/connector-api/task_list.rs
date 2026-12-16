@@ -79,6 +79,7 @@ mod tests {
                 owner,
                 Create {
                     title: "Fresh task".into(),
+                    description: None,
                     due: chrono::Utc::now(),
                     request_id: Uuid::new_v4(),
                 },
