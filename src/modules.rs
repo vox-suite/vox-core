@@ -101,6 +101,7 @@ static CATALOG: LazyLock<Vec<ModuleSpec>> = LazyLock::new(|| {
         timeline,
         crate::meetings::spec(),
         crate::tasks::spec(),
+        crate::home::spec(),
     ];
     specs.extend(Provider::ALL.map(Provider::module_spec));
     let mut module_ids = HashSet::new();
@@ -190,7 +191,7 @@ pub fn module_catalog(
             } else if spec.id == crate::timeline::MODULE {
                 edges.push(TopologyEdge::module_functions(crate::timeline::MODULE));
                 crate::timeline::capabilities()
-            } else if spec.id == crate::tasks::MODULE {
+            } else if matches!(spec.id.as_str(), crate::tasks::MODULE | crate::home::MODULE) {
                 serde_json::json!(spec.functions)
             } else if spec.id == crate::meetings::MODULE {
                 use vox_connections::ModuleFunction;

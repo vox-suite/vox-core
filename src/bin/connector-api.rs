@@ -29,6 +29,8 @@ mod activity_socket;
 #[cfg(test)]
 #[path = "connector-api/activity_test.rs"]
 mod activity_test;
+#[path = "connector-api/home.rs"]
+mod home;
 #[path = "connector-api/meeting_mcp.rs"]
 mod meeting_mcp;
 #[path = "connector-api/meeting_transcription.rs"]
@@ -1009,6 +1011,10 @@ async fn no_store(mut response: Response) -> Response {
 fn app(state: AppState) -> Router {
     Router::new()
         .route("/health/ready", get(ready))
+        .route(
+            "/v1/connector-accounts/home",
+            post(home::render).layer(Extension(home::Planner::new())),
+        )
         .route("/v1/mcp/meetings", post(meeting_mcp::handle))
         .route("/v1/connector-accounts", get(accounts))
         .route("/v1/connector-accounts/topology", get(topology))

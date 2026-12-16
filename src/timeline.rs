@@ -423,6 +423,45 @@ impl TimelineReader {
         Ok(json!({ "revision": revision, "days": days }))
     }
 
+    pub(crate) async fn home_activity(
+        &self,
+        links: &[Uuid],
+        now: DateTime<Utc>,
+        timezone: &str,
+    ) -> Result<Vec<crate::home::Activity>> {
+        let scope = &self.0;
+        scope
+            .read_rows(
+                MODULE,
+                RESOURCE,
+                stmt(
+                    "SELECT * FROM vox_storage.home_activity($1,$2,$3,$4,$5,$6)",
+                    [
+                        scope.tenant.into(),
+                        scope.instance_id().into(),
+                        scope.generation.into(),
+                        json!(links).into(),
+                        now.into(),
+                        timezone.into(),
+                    ],
+                ),
+            )
+            .await?
+            .iter()
+            .map(|row| {
+                Ok(crate::home::Activity {
+                    source: column(row, "source")?,
+                    bins: serde_json::from_value(column(row, "bins")?)
+                        .map_err(|_| StorageError::Backend)?,
+                    seconds: column(row, "seconds")?,
+                    upcoming: column(row, "upcoming")?,
+                    next_at: column(row, "next_at")?,
+                    next_title: column(row, "next_title")?,
+                })
+            })
+            .collect()
+    }
+
     pub async fn counts(&self, input: DaysQuery, allowed_links: &[Uuid]) -> Result<Value> {
         let summary = self.days(input, allowed_links).await?;
         let rows = summary["days"].as_array().ok_or(StorageError::Backend)?;
@@ -816,6 +855,38 @@ mod tests {
                 .await
                 .unwrap();
         }
+        let briefing = timeline.reader(tenant).await.unwrap();
+        let after = occurred_at + Duration::hours(2);
+        let rows = briefing.home_activity(&[link], after, "UTC").await.unwrap();
+        assert_eq!(rows.len(), 2);
+        let visible = briefing.home_activity(&[], after, "UTC").await.unwrap();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].bins, [0, 0, 0, 0, 0, 1]);
+        assert_eq!(visible[0].seconds, 3600);
+        assert!(
+            briefing
+                .home_activity(&[], occurred_at + Duration::hours(5), "UTC")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let future = briefing
+            .home_activity(&[], occurred_at - Duration::hours(1), "Asia/Kolkata")
+            .await
+            .unwrap();
+        assert_eq!(future[0].upcoming, 1);
+        assert_eq!(future[0].next_title.as_deref(), Some("Manual event"));
+        assert_eq!(future[0].seconds, 0);
+        assert!(
+            timeline
+                .reader(stranger)
+                .await
+                .unwrap()
+                .home_activity(&[link], after, "UTC")
+                .await
+                .unwrap()
+                .is_empty()
+        );
         let result = timeline
             .query(
                 tenant,
