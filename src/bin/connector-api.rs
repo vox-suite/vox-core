@@ -33,6 +33,8 @@ mod activity_test;
 mod meeting_mcp;
 #[path = "connector-api/meeting_transcription.rs"]
 mod meeting_transcription;
+#[path = "connector-api/task_list.rs"]
+mod task_list;
 #[path = "connector-api/timeline_api.rs"]
 mod timeline_api;
 #[cfg(test)]
@@ -77,13 +79,21 @@ impl FromRequestParts<AppState> for SupabaseUser {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let token = parts
-            .headers
-            .get(header::AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer "))
-            .filter(|value| !value.is_empty())
-            .ok_or(ApiError(StatusCode::UNAUTHORIZED, "sign_in_required"))?;
+        Self::authenticate(state, bearer(&parts.headers)?).await
+    }
+}
+
+fn bearer(headers: &axum::http::HeaderMap) -> Result<&str, ApiError> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .filter(|value| !value.is_empty())
+        .ok_or(ApiError(StatusCode::UNAUTHORIZED, "sign_in_required"))
+}
+
+impl SupabaseUser {
+    async fn authenticate(state: &AppState, token: &str) -> Result<Self, ApiError> {
         let response = state
             .auth_client
             .get(state.auth_user_url.clone())
@@ -443,12 +453,6 @@ async fn review_actions(
         .import_meeting(t, id, options.include_unknown)
         .await?;
     Ok(StatusCode::NO_CONTENT)
-}
-async fn list_tasks(
-    State(state): State<AppState>,
-    Tenant(t): Tenant,
-) -> Result<Json<Vec<vox_core::tasks::Task>>, ApiError> {
-    Ok(Json(state.service.tasks().list(t).await?))
 }
 async fn create_task(
     State(state): State<AppState>,
@@ -953,7 +957,9 @@ fn app(state: AppState) -> Router {
         .route("/v1/connector-accounts/agent/chat", post(agent_chat))
         .route(
             "/v1/connector-accounts/tasks",
-            get(list_tasks).post(create_task),
+            get(task_list::list)
+                .post(create_task)
+                .layer(axum::Extension(task_list::Routes::default())),
         )
         .route(
             "/v1/connector-accounts/tasks/from-meeting/{id}",
