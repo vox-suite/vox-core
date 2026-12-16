@@ -1224,6 +1224,7 @@ mod tests {
             .unwrap()
             .replies
             .push_back(reply(json!(["Notify QA", "Share notes"]), json!([])));
+        model.lock().unwrap().replies.push_front(json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"invalid"}}]}));
         let inputs = crate::tasks::plans::meeting_sources(meeting_id, &meeting["analysis"]);
         assert_eq!(tasks.plan(tenant, &agent, inputs).await.unwrap(), 1);
         tasks.follow_up(tenant, &meeting).await.unwrap();
