@@ -6,6 +6,9 @@ use chrono::{DateTime, Utc};
 use sea_orm::{ConnectionTrait, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::sync::{Arc, Mutex};
+use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
 use vox_connections::{
     ACTIVITY_SCHEMA, ActivityChange, ConnectorFunction, Export, Field, FieldType,
@@ -221,13 +224,22 @@ impl Excerpt {
 pub struct Meetings<'a>(pub &'a StorageHost);
 
 #[derive(Clone)]
-pub struct MeetingReader(ScopedStorage);
+pub struct MeetingReader {
+    scope: ScopedStorage,
+    last: Arc<Mutex<Option<Arc<LastSnapshot>>>>,
+}
+
+// Bound retained JSON across all sessions. An exhausted budget simply
+// falls back to the same full read as a first visit.
+static SNAPSHOT_BYTES: Semaphore = Semaphore::const_new(16 * 1024 * 1024);
+struct LastSnapshot {
+    id: Uuid,
+    digest: Vec<u8>,
+    text: String,
+    _budget: SemaphorePermit<'static>,
+}
 
 impl MeetingReader {
-    pub fn tenant(&self) -> Uuid {
-        self.0.tenant
-    }
-
     pub async fn search(&self, offset: u32, limit: u32, search: Option<String>) -> Result<Value> {
         let search = search
             .map(|value| value.trim().to_owned())
@@ -238,7 +250,7 @@ impl MeetingReader {
         {
             return Err(StorageError::Invalid("meeting search is too long".into()));
         }
-        let scope = &self.0;
+        let scope = &self.scope;
         let rows = scope
             .read_rows(
                 MODULE,
@@ -276,36 +288,106 @@ impl MeetingReader {
     }
 
     pub async fn get(&self, id: Uuid) -> Result<Value> {
-        let (_, mut snapshot) = snapshot(&self.0, id).await?.ok_or(StorageError::NotFound)?;
+        let last = self
+            .last
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .filter(|saved| saved.id == id);
+        let digest = last.as_ref().map(|saved| saved.digest.clone());
+        let (_, body) = read_snapshot(&self.scope, id, digest)
+            .await?
+            .ok_or(StorageError::NotFound)?;
+        let mut snapshot: Value = match body {
+            Some(text) => {
+                let value = decode_snapshot(&text)?;
+                self.remember(id, text);
+                value
+            }
+            None => decode_snapshot(&last.ok_or(StorageError::Backend)?.text)?,
+        };
         if let Some(title) = snapshot["display_title"].as_str() {
             snapshot["title"] = json!(title);
         }
         Ok(snapshot)
     }
+
+    fn remember(&self, id: Uuid, text: String) {
+        if text.len() > 1024 * 1024 || Arc::strong_count(&self.last) == 1 {
+            return;
+        }
+        let Ok(budget) = SNAPSHOT_BYTES.try_acquire_many(text.len() as u32) else {
+            return;
+        };
+        let saved = Arc::new(LastSnapshot {
+            id,
+            digest: Sha256::digest(text.as_bytes()).to_vec(),
+            text,
+            _budget: budget,
+        });
+        let Ok(mut slot) = self.last.lock() else {
+            return;
+        };
+        let expected = Arc::downgrade(&saved);
+        *slot = Some(saved);
+        let last = Arc::downgrade(&self.last);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(90)).await;
+            if let (Some(last), Some(expected)) = (last.upgrade(), expected.upgrade())
+                && let Ok(mut slot) = last.lock()
+                && slot
+                    .as_ref()
+                    .is_some_and(|saved| Arc::ptr_eq(saved, &expected))
+            {
+                *slot = None;
+            }
+        });
+    }
 }
+
+fn decode_snapshot(text: &str) -> Result<Value> {
+    serde_json::from_str(text).map_err(|_| StorageError::Backend)
+}
+
 async fn snapshot(scope: &ScopedStorage, id: Uuid) -> Result<Option<(Uuid, Value)>> {
+    let Some((row, body)) = read_snapshot(scope, id, None).await? else {
+        return Ok(None);
+    };
+    Ok(Some((
+        row,
+        decode_snapshot(&body.ok_or(StorageError::Backend)?)?,
+    )))
+}
+
+// A missing row remains a 404. Only a matching hash of the live, authorized
+// snapshot suppresses the large payload on the Postgres connection.
+async fn read_snapshot(
+    scope: &ScopedStorage,
+    id: Uuid,
+    digest: Option<Vec<u8>>,
+) -> Result<Option<(Uuid, Option<String>)>> {
     let row = scope
         .read_rows(
             MODULE,
             RESOURCE,
             stmt(
-                "SELECT * FROM vox_storage.meeting_snapshot($1,$2,$3,$4)",
+                "SELECT id, CASE WHEN $5::bytea IS NULL THEN f_snapshot
+                         WHEN sha256(convert_to(f_snapshot,'UTF8')) = $5 THEN NULL
+                         ELSE f_snapshot END AS f_snapshot
+         FROM vox_storage.meeting_snapshot($1,$2,$3,$4)",
                 [
                     scope.tenant.into(),
                     scope.instance_id().into(),
                     scope.generation.into(),
                     id.to_string().into(),
+                    digest.into(),
                 ],
             ),
         )
         .await?
         .pop();
-    row.map(|row| {
-        let snapshot: String = column(&row, "f_snapshot")?;
-        let snapshot = serde_json::from_str(&snapshot).map_err(|_| StorageError::Backend)?;
-        Ok((column(&row, "id")?, snapshot))
-    })
-    .transpose()
+    row.map(|row| Ok((column(&row, "id")?, column(&row, "f_snapshot")?)))
+        .transpose()
 }
 
 impl Meetings<'_> {
@@ -463,7 +545,10 @@ impl Meetings<'_> {
     }
 
     pub async fn reader(&self, tenant: Uuid) -> Result<MeetingReader> {
-        Ok(MeetingReader(self.scope(tenant).await?))
+        Ok(MeetingReader {
+            scope: self.scope(tenant).await?,
+            last: Default::default(),
+        })
     }
 
     pub async fn get(&self, tenant: Uuid, id: Uuid) -> Result<Value> {
@@ -683,10 +768,25 @@ mod tests {
         assert_eq!(page.as_array().unwrap().len(), 1);
         assert_eq!(page[0]["id"], id.to_string());
         assert!(page[0].get("tracks").is_none());
+        let reader = service.meetings().reader(owner).await.unwrap();
         assert_eq!(
-            service.meetings().get(owner, id).await.unwrap()["title"],
+            reader.clone().get(id).await.unwrap()["title"],
             "Fixture call"
         );
+        let saved = reader.last.lock().unwrap().clone().unwrap();
+        assert!(
+            read_snapshot(&reader.scope, id, Some(saved.digest.clone()))
+                .await
+                .unwrap()
+                .unwrap()
+                .1
+                .is_none()
+        );
+        assert_eq!(reader.get(id).await.unwrap()["title"], "Fixture call");
+        assert!(matches!(
+            reader.get(Uuid::new_v4()).await,
+            Err(StorageError::NotFound)
+        ));
         assert!(matches!(
             service.meetings().get(stranger, id).await,
             Err(StorageError::NotFound)
@@ -703,6 +803,10 @@ mod tests {
             .rename(owner, id, "Launch readiness")
             .await
             .unwrap();
+        assert_eq!(
+            reader.clone().get(id).await.unwrap()["title"],
+            "Launch readiness"
+        );
         // Retried and newer captures must retain the title and remain searchable.
         service.meetings().save(owner, capture()).await.unwrap();
         let mut newer = capture();
@@ -928,7 +1032,9 @@ mod tests {
         );
         let meetings = service.meetings();
         let scope = meetings.scope(owner).await.unwrap();
+        reader.clone().get(id).await.unwrap();
         meetings.0.revoke(owner, scope.instance_id()).await.unwrap();
+        assert!(matches!(reader.get(id).await, Err(StorageError::Denied)));
         assert!(matches!(
             snapshot(&scope, id).await,
             Err(StorageError::Denied)
