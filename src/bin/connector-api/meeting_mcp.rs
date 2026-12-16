@@ -1,4 +1,4 @@
-//! Stateless JSON responses over MCP Streamable HTTP. No task writes, arbitrary SQL or raw snapshots.
+//! Stateless JSON responses over MCP Streamable HTTP. Meeting tools are read-only. DevRev task sync has its own authenticated endpoint.
 use super::{AppState, ChatInput, Tenant, agent_chat};
 use axum::{
     Json,
@@ -22,6 +22,26 @@ pub(super) async fn handle(
     headers: HeaderMap,
     Json(msg): Json<Value>,
 ) -> Response {
+    serve(state, tenant, headers, msg, false).await
+}
+pub(super) async fn devrev(
+    State(state): State<AppState>,
+    Tenant(tenant): Tenant,
+    headers: HeaderMap,
+    Json(msg): Json<Value>,
+) -> Response {
+    serve(state, tenant, headers, msg, true).await
+}
+fn devrev_tools() -> Value {
+    json!({"tools":[{"name":"sync_devrev_tasks","description":"Read recent assigned work and comments and update suggested Vox tasks and checklists for one connected DevRev account.","annotations":{"readOnlyHint":false,"destructiveHint":false},"inputSchema":{"type":"object","additionalProperties":false,"properties":{"instance_id":{"type":"string","format":"uuid"}},"required":["instance_id"]}}]})
+}
+async fn serve(
+    state: AppState,
+    tenant: uuid::Uuid,
+    headers: HeaderMap,
+    msg: Value,
+    devrev: bool,
+) -> Response {
     if headers
         .get("origin")
         .is_some_and(|origin| origin != "https://api.callvox.in")
@@ -41,10 +61,37 @@ pub(super) async fn handle(
     }
     let result = match msg["method"].as_str().unwrap_or_default() {
         "initialize" => {
-            json!({"protocolVersion":match msg["params"]["protocolVersion"].as_str(){Some("2025-06-18")=>"2025-06-18",Some("2025-03-26")=>"2025-03-26",_=>VERSION},"capabilities":{"tools":{}},"serverInfo":{"name":"vox-meetings","version":env!("CARGO_PKG_VERSION")}})
+            json!({"protocolVersion":match msg["params"]["protocolVersion"].as_str(){Some("2025-06-18")=>"2025-06-18",Some("2025-03-26")=>"2025-03-26",_=>VERSION},"capabilities":{"tools":{}},"serverInfo":{"name":if devrev {"vox-devrev"} else {"vox-meetings"},"version":env!("CARGO_PKG_VERSION")}})
         }
         "ping" => json!({}),
+        "tools/list" if devrev => devrev_tools(),
         "tools/list" => tools(),
+        "tools/call" if devrev => {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Input {
+                instance_id: uuid::Uuid,
+            }
+            if msg["params"]["name"] != "sync_devrev_tasks" {
+                return error(-32602, "Unknown tool");
+            }
+            let Ok(args) = serde_json::from_value::<Input>(msg["params"]["arguments"].clone())
+            else {
+                return error(-32602, "Expected instance_id");
+            };
+            match state
+                .service
+                .sync_devrev_tasks(tenant, args.instance_id)
+                .await
+            {
+                Ok(updated) => {
+                    json!({"content":[{"type":"text","text":format!("Updated {updated} tasks")}],"structuredContent":{"updated":updated},"isError":false})
+                }
+                Err(_) => {
+                    json!({"content":[{"type":"text","text":"Task sync unavailable. Check your linked DevRev account and sync settings."}],"isError":true})
+                }
+            }
+        }
         "tools/call" => {
             let Some(mut args) = msg["params"]["arguments"].as_object().cloned() else {
                 return error(-32602, "Expected arguments");
@@ -112,4 +159,16 @@ fn only_read_tools_are_exposed() {
             .iter()
             .all(|tool| tool["annotations"]["readOnlyHint"] == true)
     );
+}
+
+#[test]
+fn devrev_mcp_has_one_account_scoped_write() {
+    let tools = devrev_tools();
+    let entries = tools["tools"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    let tool = &entries[0];
+    assert_eq!(tool["name"], "sync_devrev_tasks");
+    assert_eq!(tool["annotations"]["readOnlyHint"], false);
+    assert_eq!(tool["inputSchema"]["required"], json!(["instance_id"]));
+    assert_eq!(tool["inputSchema"]["additionalProperties"], false);
 }

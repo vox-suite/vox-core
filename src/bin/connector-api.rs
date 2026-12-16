@@ -517,6 +517,7 @@ async fn review_actions(
         .tasks()
         .import_meeting(t, id, options.include_unknown)
         .await?;
+    state.service.schedule_meeting_tasks(t, id);
     Ok(StatusCode::NO_CONTENT)
 }
 async fn create_task(
@@ -642,12 +643,16 @@ async fn save_meeting(
     Tenant(tenant): Tenant,
     Json(capture): Json<vox_core::meetings::Capture>,
 ) -> Result<StatusCode, ApiError> {
+    let analyzed = capture.analyzed_id();
     state
         .service
         .meetings()
         .save(tenant, capture)
         .await
         .map_err(ConnectionError::from)?;
+    if let Some(id) = analyzed {
+        state.service.schedule_meeting_tasks(tenant, id);
+    }
     state.service.schedule_meeting_index(tenant);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1016,6 +1021,7 @@ fn app(state: AppState) -> Router {
             post(home::render).layer(Extension(home::Planner::new())),
         )
         .route("/v1/mcp/meetings", post(meeting_mcp::handle))
+        .route("/v1/mcp/devrev", post(meeting_mcp::devrev))
         .route("/v1/connector-accounts", get(accounts))
         .route("/v1/connector-accounts/topology", get(topology))
         .route("/v1/connector-accounts/snapshot", get(connections_snapshot))
@@ -1247,6 +1253,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    let agent = Agent::from_env()?.map(Arc::new);
     let storage = connect_storage(&admin, &runtime).await?;
     vox_core::timeline::Timeline::initialize(&storage).await?;
     vox_core::meetings::Meetings::initialize(&storage).await?;
@@ -1256,6 +1263,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     storage.provision(&devrev::manifest()).await?;
     let service = Arc::new(
         ConnectionService::new(storage, &key, spotify, playstation)?
+            .with_task_agent(agent.clone())
             .with_more_providers(google, gmail, devrev)
             .with_activity_providers(github::Client::new()?, steam),
     );
@@ -1287,7 +1295,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .transpose()?
             .map(Arc::new),
         transcriber,
-        agent: Agent::from_env()?.map(Arc::new),
+        agent,
         auth_user_url,
         auth_key,
         auth_client: reqwest::Client::builder()

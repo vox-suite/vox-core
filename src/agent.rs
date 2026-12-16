@@ -278,7 +278,7 @@ impl Agent {
             .ok_or(AgentError::Upstream)
     }
 
-    async fn complete_text(
+    pub(crate) async fn complete_text(
         &self,
         instructions: &str,
         input: Value,
@@ -1125,6 +1125,117 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let agent = Agent::new("test-model".into(), "test-key".into(), url).unwrap();
         (agent, model, server)
+    }
+
+    #[tokio::test]
+    #[ignore = "isolated Postgres"]
+    async fn task_planner_keeps_one_parent_and_respects_manual_steps() {
+        use crate::tasks::{Change, Tasks, plans::Source};
+        let db = crate::StorageHost::connect(
+            &env::var("VOX_TEST_ADMIN_URL").unwrap(),
+            &env::var("VOX_TEST_RUNTIME_URL").unwrap(),
+        )
+        .await
+        .unwrap();
+        Tasks::initialize(&db).await.unwrap();
+        let tasks = Tasks::from_host(&db);
+        let tenant = Uuid::new_v4();
+        let source = |text: &str| Source {
+            key: "devrev:test:issue".into(),
+            origin: "devrev",
+            context: text.into(),
+            create: true,
+            reference: "ISS-10".into(),
+        };
+        let reply = |add: Value, completed: Value| json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":json!({"plans":[{"index":0,"title":"Fix search","description":"Investigate latency and release a fix.","add":add,"completed":completed}]}).to_string()}}]});
+        let (agent, model, server) = mock_model([reply(
+            json!(["Investigate", "Raise PR", "Deploy"]),
+            json!([]),
+        )])
+        .await;
+        let text = "Investigate, raise PR and deploy";
+        assert_eq!(
+            tasks
+                .plan(tenant, &agent, vec![source(text)])
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            tasks
+                .plan(tenant, &agent, vec![source(text)])
+                .await
+                .unwrap(),
+            0
+        );
+        let rows = tasks.list(tenant).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.state, "suggested");
+        let steps = json!(row.subtasks);
+        let edit = json!({"subtask":{"id":steps[0]["id"],"done":false}});
+        assert!(
+            tasks
+                .apply_change(
+                    Uuid::new_v4(),
+                    row.id,
+                    serde_json::from_value(edit.clone()).unwrap()
+                )
+                .await
+                .is_err()
+        );
+        tasks
+            .apply_change(tenant, row.id, serde_json::from_value(edit).unwrap())
+            .await
+            .unwrap();
+        tasks
+            .apply_change(tenant, row.id, Change::AddSubtask("Notify QA".into()))
+            .await
+            .unwrap();
+        let evidence = "Investigation finished and PR opened.";
+        model.lock().unwrap().replies.push_back(reply(json!(["Deploy"]),json!([
+            {"id":steps[0]["id"],"evidence":evidence},{"id":steps[1]["id"],"evidence":evidence},{"id":steps[2]["id"],"evidence":"Deployed to production."}
+        ])));
+        assert_eq!(
+            tasks
+                .plan(tenant, &agent, vec![source(evidence)])
+                .await
+                .unwrap(),
+            1
+        );
+        let rows = tasks.list(tenant).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, row.id);
+        let result = json!(rows[0].subtasks);
+        assert_eq!(result.as_array().unwrap().len(), 4);
+        assert_eq!(result[0]["done"], false);
+        assert_eq!(result[1]["done"], true);
+        assert_eq!(result[2]["done"], false);
+        assert_eq!(result[3]["manual"], true);
+        assert_eq!(model.lock().unwrap().requests.len(), 2);
+        let meeting_id = Uuid::new_v4();
+        let meeting = json!({"id":meeting_id,"created_ms":chrono::Utc::now().timestamp_millis(),
+        "analysis":{"stale":false,"action_keys":["release"],"response":{"analysis":{"actions":[
+            {"owner":"me","title":"Coordinate release","notes":"Notify QA and share notes","evidence_ids":["mine"]}
+        ]}}}});
+        tasks.follow_up(tenant, &meeting).await.unwrap();
+        model
+            .lock()
+            .unwrap()
+            .replies
+            .push_back(reply(json!(["Notify QA", "Share notes"]), json!([])));
+        let inputs = crate::tasks::plans::meeting_sources(meeting_id, &meeting["analysis"]);
+        assert_eq!(tasks.plan(tenant, &agent, inputs).await.unwrap(), 1);
+        tasks.follow_up(tenant, &meeting).await.unwrap();
+        let rows = tasks.list(tenant).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        let follow_up = rows
+            .iter()
+            .find(|t| t.meeting_id == Some(meeting_id))
+            .unwrap();
+        assert_eq!(follow_up.subtasks.len(), 2);
+        assert_eq!(follow_up.title, "Coordinate release");
+        server.abort();
     }
 
     fn tool_request(name: &str, args: &str) -> Value {

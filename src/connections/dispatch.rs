@@ -49,6 +49,11 @@ impl ConnectionService {
             FunctionOperation::Sync => {
                 let AccountQuery { instance_id } = input(arguments)?;
                 self.connector_scope(tenant, provider, instance_id).await?;
+                if provider == Provider::DevRev && function.id == "sync_devrev_tasks" {
+                    return Ok(
+                        json!({"updated":self.sync_devrev_tasks(tenant,instance_id).await?}),
+                    );
+                }
                 self.start_sync(tenant, instance_id).await?;
                 Ok(json!({"accepted": true}))
             }
@@ -96,6 +101,9 @@ impl ConnectionService {
                         .named_function::<ReadRecords>(function.id)?
                         .invoke(&scope, &query)
                         .await?;
+                    if provider == Provider::DevRev {
+                        self.schedule_devrev_tasks(tenant, query.instance_id);
+                    }
                     return Ok(json!(page));
                 }
                 let export = spec
@@ -112,7 +120,7 @@ impl ConnectionService {
         }
     }
 
-    async fn connector_scope(
+    pub(super) async fn connector_scope(
         &self,
         tenant: Uuid,
         provider: Provider,

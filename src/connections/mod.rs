@@ -15,6 +15,7 @@ mod spotify_history;
 mod sync;
 mod sync_history;
 mod sync_status;
+mod task_updates;
 
 pub use contract::ConnectorContract;
 pub use sync_status::AccountStatus;
@@ -109,7 +110,7 @@ impl Provider {
             Self::PlayStation => playstation_import::spec(),
             Self::GoogleCalendar => google::Kind::Calendar.module_spec(),
             Self::Gmail => google::Kind::Gmail.module_spec(),
-            Self::DevRev => devrev::module_spec(),
+            Self::DevRev => task_updates::spec(),
             Self::Github => github::module_spec(),
             Self::Steam => steam::module_spec(),
             Self::Youtube => youtube::module_spec(),
@@ -204,6 +205,7 @@ pub struct ConnectionService {
     playstation: Option<playstation::Client>,
     google: Option<(google::Client, url::Url)>,
     gmail_enabled: bool,
+    task_agent: Option<Arc<crate::agent::Agent>>,
     devrev: Option<devrev::Client>,
     github: Option<github::Client>,
     steam: Option<(steam::Client, url::Url)>,
@@ -288,6 +290,7 @@ impl ConnectionService {
             google: None,
             gmail_enabled: false,
             devrev: None,
+            task_agent: None,
             github: None,
             steam: None,
         })

@@ -177,3 +177,12 @@ Desktop requests `POST /v1/connector-accounts/home` with a bearer token and `{"t
 Gemini 3.1 Flash-Lite selects up to three facts, their order, a component for each, and the overall layout. It receives counts, source keys and times. Titles stay out of the model request. Core resolves all displayed values from current records. The model cannot supply raw HTML, links or actions. The response identifies whether the agent or the fallback selected the highlights.
 
 Use `GEMINI_API_KEY` or the existing `VOX_MEETINGS_GEMINI_API_KEY`. Without a key or valid plan, Core ranks the available facts locally. The account-scoped cache coalesces concurrent requests, reuses unchanged plans and allows one generation attempt per three hours per API process. A restart or another replica has a separate cache. No scheduled work runs for closed desktops. Apply the Home activity migration before deploying Core.
+
+## Personal task checklists
+
+Apply the task checklist migration before running Core. Configure the Vox agent to enable automatic planning. Manual checklist edits work without a model.
+
+- After a meeting recap is saved or reviewed, Vox can break down the user's own commitments when summary access is enabled. The planner receives action titles and notes. Transcript access is unnecessary.
+- A successful DevRev account sync or assigned-work read schedules planning. An authenticated MCP client can also call `sync_devrev_tasks` at `POST /v1/mcp/devrev` with the linked account's `instance_id`. Sync must be enabled. Vox checks the 12 most recently modified assigned issues and tickets and up to five timeline entries per item. New suggestions require open work modified within 14 days.
+- Vox sends selected work details and comments to the configured model. Each source has a stable task key. A changed source can add steps or mark an existing step done using a supporting quote. Manual checkbox choices take precedence. The user controls the parent task's status.
+- Submit `{"add_subtask":"Notify QA"}` or `{"subtask":{"id":"<step UUID>","done":true}}` to `POST /v1/connector-accounts/tasks/{id}`. Each task supports up to 24 steps.

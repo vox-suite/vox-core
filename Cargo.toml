@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+futures-util = "0.3"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
@@ -28,5 +29,4 @@ vox-shared = { git = "https://github.com/vox-suite/vox-shared.git", rev = "6f9d4
 jsonschema = { version = "0.57.0", default-features = false }
 
 [dev-dependencies]
-futures-util = "0.3"
 tokio-tungstenite = "0.29"

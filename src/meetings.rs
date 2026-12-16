@@ -195,6 +195,14 @@ pub struct Capture {
     summary: String,
     transcript: String,
 }
+impl Capture {
+    pub fn analyzed_id(&self) -> Option<Uuid> {
+        self.meeting["analysis"]["action_keys"]
+            .as_array()?
+            .first()?;
+        self.meeting["id"].as_str()?.parse().ok()
+    }
+}
 
 #[derive(Deserialize, Serialize)]
 struct Listing {
@@ -658,6 +666,22 @@ impl Meetings<'_> {
 }
 
 impl ReadSummary {
+    pub(crate) async fn commitments(
+        &self,
+        service: &crate::connections::ConnectionService,
+        tenant: Uuid,
+        id: Uuid,
+    ) -> crate::connections::Result<Vec<crate::tasks::plans::Source>> {
+        if !service.meeting_access(tenant).await?.summary {
+            return Ok(Vec::new());
+        }
+        let meeting = service.meetings().get(tenant, id).await?;
+        Ok(crate::tasks::plans::meeting_sources(
+            id,
+            &meeting["analysis"],
+        ))
+    }
+
     pub(crate) async fn read(
         &self,
         service: &crate::connections::ConnectionService,

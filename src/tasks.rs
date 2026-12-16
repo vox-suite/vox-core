@@ -1,6 +1,8 @@
 //! Account-owned tasks. Unaccepted suggestions expire at read and transition time.
+pub(crate) mod plans;
 use crate::{ScopedStorage, StorageHost, backend, column, stmt};
 use chrono::{DateTime, Duration, Utc};
+use plans::{Checklist, Subtask};
 use sea_orm::{ConnectionTrait, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -51,6 +53,7 @@ pub fn spec() -> ModuleSpec {
     let fields = [
         "title",
         "description",
+        "checklist",
         "state",
         "due",
         "origin",
@@ -67,8 +70,8 @@ pub fn spec() -> ModuleSpec {
                 } else {
                     FieldType::Text
                 },
-                required: n != "description",
-                nullable: n == "description",
+                required: !matches!(n, "description" | "checklist"),
+                nullable: matches!(n, "description" | "checklist"),
                 meaning: None,
                 choices: vec![],
                 fields: None,
@@ -82,7 +85,7 @@ pub fn spec() -> ModuleSpec {
             module: MODULE.into(),
             resources: vec![Resource {
                 name: RESOURCE.into(),
-                version: 2,
+                version: 3,
                 provider_keys: true,
                 fields,
             }],
@@ -105,6 +108,11 @@ pub fn spec() -> ModuleSpec {
 #[derive(Serialize, Debug)]
 pub struct Task {
     pub schema_version: u8,
+    pub subtasks: Vec<Subtask>,
+    #[serde(skip)]
+    pub(crate) source_key: String,
+    #[serde(skip)]
+    pub(crate) fingerprint: String,
     pub assignee: &'static str,
     pub id: Uuid,
     pub title: String,
@@ -131,8 +139,23 @@ pub enum Change {
     State(String),
     Description(String),
     FillDescription(String),
+    AddSubtask(String),
+    Subtask { id: Uuid, done: bool },
 }
 
+fn action_origin(analysis: &Value, a: &Value, include_unknown: bool) -> Option<&'static str> {
+    let first = a["evidence_ids"].as_array()?.first()?.as_str()?;
+    let personal = analysis["debrief"]["schema_version"] == 3
+        && analysis["debrief"]["personal_turn_ids"]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|v| v == first));
+    match a["owner"].as_str() {
+        Some("unknown") if personal => Some("meeting"),
+        Some("me") => Some("meeting"),
+        Some("unknown") if include_unknown => Some("meeting_unassigned"),
+        _ => None,
+    }
+}
 fn description(value: &str) -> Result<Option<&str>> {
     let value = value.trim();
     if value.chars().count() > 4000 || value.contains('\0') {
@@ -287,7 +310,7 @@ impl<'a> Tasks<'a> {
                 MODULE,
                 RESOURCE,
                 stmt(
-                    "SELECT * FROM vox_storage.list_tasks_v2($1,$2,$3)",
+                    "SELECT * FROM vox_storage.list_tasks_v3($1,$2,$3)",
                     [
                         scope.tenant.into(),
                         scope.instance_id().into(),
@@ -301,8 +324,13 @@ impl<'a> Tasks<'a> {
             .map(|r| {
                 let id = column::<Option<Uuid>>(r, "id")?.ok_or(StorageError::Denied)?;
                 let due = column(r, "f_due")?;
+                let plan =
+                    Checklist::decode(column::<Option<String>>(r, "f_checklist")?.as_deref())?;
                 Ok(Task {
-                    schema_version: 3,
+                    schema_version: 4,
+                    source_key: column::<Option<String>>(r, "provider_key")?.unwrap_or_default(),
+                    fingerprint: plan.fingerprint,
+                    subtasks: plan.steps,
                     created_at: column(r, "created_at")?,
                     description: column(r, "f_description")?,
                     assignee: "me",
@@ -327,6 +355,7 @@ impl<'a> Tasks<'a> {
         origin: &str,
         meeting: Option<Uuid>,
         estimated: bool,
+        plan: Option<&Checklist>,
     ) -> Result<()> {
         let title = title.trim();
         if title.is_empty() || title.chars().count() > 500 || title.chars().any(char::is_control) {
@@ -334,6 +363,7 @@ impl<'a> Tasks<'a> {
         }
         let data = json!({
             "title": title,
+            "checklist": plan.map(Checklist::encode),
             "description": description(details.unwrap_or_default())?,
             "state": if origin == "manual" { "confirmed" } else { "suggested" },
             "due": due.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
@@ -347,7 +377,7 @@ impl<'a> Tasks<'a> {
             .upsert(
                 RESOURCE,
                 Upsert {
-                    schema_version: 2,
+                    schema_version: 3,
                     provider_key: key,
                     order: SourceOrder::Revision(1),
                     data: data.as_object().unwrap().clone(),
@@ -371,6 +401,7 @@ impl<'a> Tasks<'a> {
             "manual",
             None,
             false,
+            None,
         )
         .await
     }
@@ -398,6 +429,7 @@ impl<'a> Tasks<'a> {
             source.origin(),
             None,
             due.is_none(),
+            None,
         )
         .await
     }
@@ -412,6 +444,12 @@ impl<'a> Tasks<'a> {
             .await?
             .ok_or(StorageError::NotFound)?;
         match change {
+            edit @ (Change::AddSubtask(_) | Change::Subtask { .. }) => {
+                let mut plan =
+                    Checklist::decode(row.data.get("checklist").and_then(Value::as_str))?;
+                plan.edit(edit)?;
+                row.data.insert("checklist".into(), json!(plan.encode()));
+            }
             Change::State(next) => {
                 let due: DateTime<Utc> = serde_json::from_value(row.data["due"].clone())
                     .map_err(|_| StorageError::Backend)?;
@@ -451,7 +489,7 @@ impl<'a> Tasks<'a> {
                 Update {
                     operation_id: Uuid::new_v4(),
                     expected_revision: row.receipt.revision,
-                    schema_version: 2,
+                    schema_version: 3,
                     data: row.data,
                 },
             )
@@ -495,19 +533,9 @@ impl<'a> Tasks<'a> {
             return Ok(());
         };
         for (i, a) in actions.iter().take(50).enumerate() {
-            let personal = analysis["debrief"]["schema_version"] == 3
-                && analysis["debrief"]["personal_turn_ids"]
-                    .as_array()
-                    .is_some_and(|ids| ids.contains(&a["evidence_ids"][0]));
-            let origin = match a["owner"].as_str() {
-                Some("unknown") if personal => "meeting",
-                Some("me") => "meeting",
-                Some("unknown") if include_unknown => "meeting_unassigned",
-                _ => continue,
-            };
-            if a["evidence_ids"].as_array().is_none_or(Vec::is_empty) {
+            let Some(origin) = action_origin(analysis, a, include_unknown) else {
                 continue;
-            }
+            };
             let (Some(key), Some(title)) =
                 (analysis["action_keys"][i].as_str(), a["title"].as_str())
             else {
@@ -536,6 +564,7 @@ impl<'a> Tasks<'a> {
                 origin,
                 Some(id),
                 due.is_none(),
+                None,
             )
             .await?;
         }
@@ -616,9 +645,17 @@ mod tests {
         let other = Uuid::new_v4();
         let now = Utc::now();
         let m = json!({"id":Uuid::new_v4(),"created_ms":now.timestamp_millis(),"analysis":{"stale":false,"action_keys":["a","b"],"response":{"analysis":{"actions":[{"owner":"me","title":"Send proposal","notes":"  Include costs.  ","evidence_ids":["mic1"]},{"owner":"other","title":"Ignore","evidence_ids":["mic2"]}]}}}});
+        let sources = plans::meeting_sources(
+            serde_json::from_value(m["id"].clone()).unwrap(),
+            &m["analysis"],
+        );
+        assert_eq!(sources.len(), 1);
+        assert!(!sources[0].create);
+        assert!(sources[0].context.contains("Include costs"));
         tasks.follow_up(owner, &m).await.unwrap();
         let first = tasks.list(owner).await.unwrap();
         assert_eq!(first.len(), 1);
+        assert_eq!(first[0].source_key, sources[0].key);
         assert_eq!(first[0].description.as_deref(), Some("Include costs."));
         tasks
             .apply_change(

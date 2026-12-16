@@ -203,7 +203,7 @@ impl ConnectionService {
     }
 
     async fn finish_sync(
-        &self,
+        self: &Arc<Self>,
         tenant: Uuid,
         instance: Uuid,
         run: Uuid,
@@ -264,14 +264,14 @@ impl ConnectionService {
                         sync_error = $4, sync_counts = COALESCE($5::jsonb, sync_counts),
                         last_synced_at = CASE WHEN $4::text IS NULL THEN now() ELSE last_synced_at END
                     WHERE tenant_id = $1 AND instance_id = $2 AND sync_run_id = $3
-                    RETURNING instance_id
+                    RETURNING instance_id,provider
                  ), recorded AS (
                     UPDATE vox_connectors.sync_runs SET finished_at = now(), error_code = $4,
                         counts = COALESCE($5::jsonb, steps->-1->'detail'->'counts')
                     WHERE tenant_id = $1 AND instance_id IN (SELECT instance_id FROM completed)
                       AND id = $3
                  )
-                 SELECT EXISTS(SELECT FROM completed) AS updated",
+                 SELECT EXISTS(SELECT FROM completed) AS updated,(SELECT provider FROM completed) AS provider",
                 [
                     tenant.into(),
                     instance.into(),
@@ -284,6 +284,11 @@ impl ConnectionService {
             .map_err(backend)?
             .ok_or(vox_connections::StorageError::Backend)?;
         if column::<bool>(&row, "updated")? {
+            if error.is_none()
+                && column::<Option<String>>(&row, "provider")?.as_deref() == Some("devrev")
+            {
+                self.schedule_devrev_tasks(tenant, instance);
+            }
             self.storage
                 .activity
                 .publish(tenant, Activity::ConnectorStatus);
