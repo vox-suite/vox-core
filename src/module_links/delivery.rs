@@ -15,6 +15,16 @@ async fn read_export<G, F>(
 where
     F: Future<Output = Result<(Option<Record>, G)>>,
 {
+    if module == crate::finance::MODULE
+        && export.id == "activity"
+        && export.resource == crate::finance::RESOURCE
+    {
+        modules::spec(module)
+            .ok_or(StorageError::NotFound)?
+            .function::<crate::finance::Emit>()?;
+        let (record, guard) = read().await?;
+        return Ok((record.map(crate::finance::project).transpose()?, guard));
+    }
     if module == crate::meetings::MODULE
         && export.id == crate::meetings::ACTIVITY_EXPORT
         && export.resource == crate::meetings::RESOURCE
@@ -54,9 +64,7 @@ where
         });
         return Ok((projection, guard));
     }
-    spec.activity_function(export)?
-        .invoke(export, read)
-        .await
+    spec.activity_function(export)?.invoke(export, read).await
 }
 
 async fn read_linked_record(

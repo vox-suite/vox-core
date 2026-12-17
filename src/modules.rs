@@ -99,6 +99,8 @@ static CATALOG: LazyLock<Vec<ModuleSpec>> = LazyLock::new(|| {
             "Owns the Supabase connection and supplies tenant-scoped storage to modules",
         ),
         timeline,
+        crate::connections::fold::spec(),
+        crate::finance::spec(),
         crate::meetings::spec(),
         crate::tasks::spec(),
         crate::home::spec(),
@@ -144,7 +146,10 @@ pub fn module_catalog(
     let descriptors = catalog()
         .iter()
         .map(|spec| {
-            if enabled(spec) {
+            if enabled(spec)
+                && (spec.id != crate::connections::fold::MODULE
+                    || providers["fold_connected"] == true)
+            {
                 for access in &spec.service_access {
                     if crate::modules::spec(access.target).is_some_and(enabled)
                         && let Some(rule) = Rule::service(&spec.id, access.target)
@@ -191,8 +196,15 @@ pub fn module_catalog(
             } else if spec.id == crate::timeline::MODULE {
                 edges.push(TopologyEdge::module_functions(crate::timeline::MODULE));
                 crate::timeline::capabilities()
-            } else if matches!(spec.id.as_str(), crate::tasks::MODULE | crate::home::MODULE) {
+            } else if matches!(
+                spec.id.as_str(),
+                crate::tasks::MODULE | crate::home::MODULE | crate::connections::fold::MODULE
+            ) {
                 serde_json::json!(spec.functions)
+            } else if spec.id == crate::finance::MODULE {
+                let mut functions = serde_json::json!(spec.functions);
+                functions[0]["event_export"] = "activity".into();
+                functions
             } else if spec.id == crate::meetings::MODULE {
                 use vox_connections::ModuleFunction;
                 let mut functions = serde_json::to_value(spec.functions)

@@ -61,6 +61,8 @@ def main(destination):
         provider[credential] = secret(credential)
     if meetings_key_secret := os.environ.get("VOX_MEETINGS_GEMINI_KEY_SECRET"):
         provider["VOX_MEETINGS_GEMINI_API_KEY"] = secret(meetings_key_secret)
+    if redirect := os.environ.get("FOLD_REDIRECT_URI"):
+        provider.update(FOLD_REDIRECT_URI=redirect)
     if redirect := os.environ.get("SPOTIFY_REDIRECT_URI"):
         provider.update(SPOTIFY_CLIENT_ID=secret("SPOTIFY_CLIENT_ID"), SPOTIFY_REDIRECT_URI=redirect)
     if redirect := os.environ.get("PSN_REDIRECT_URI"):

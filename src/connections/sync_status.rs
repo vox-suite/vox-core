@@ -60,6 +60,7 @@ impl ConnectionService {
 
     pub fn provider_availability(&self) -> serde_json::Value {
         serde_json::json!({
+            "fold": super::fold::enabled(),
             "spotify": self.spotify.is_some(),
             "playstation": self.playstation.is_some(),
             "google_calendar": self.google.is_some(),

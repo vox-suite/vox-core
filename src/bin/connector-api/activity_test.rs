@@ -32,6 +32,9 @@ async fn activity_socket_routes_committed_writes_only_to_the_owning_tenant() {
     let admin = env::var("VOX_TEST_ADMIN_URL").unwrap();
     let runtime = env::var("VOX_TEST_RUNTIME_URL").unwrap();
     let storage = StorageHost::connect(&admin, &runtime).await.unwrap();
+    vox_core::finance::Finance::initialize(&storage)
+        .await
+        .unwrap();
     vox_core::timeline::Timeline::initialize(&storage)
         .await
         .unwrap();
@@ -100,7 +103,8 @@ async fn activity_socket_routes_committed_writes_only_to_the_owning_tenant() {
         .iter()
         .filter(|edge| edge["kind"] == "storage")
         .collect();
-    assert_eq!(observer_edges.len(), 2);
+    assert_eq!(observer_edges.len(), 3);
+    assert!(observer_edges.iter().any(|edge| edge["from"] == "finance"));
     assert!(observer_edges.iter().any(|edge| edge["from"] == "timeline"));
     let observer_meetings = observer_edges
         .iter()
@@ -114,7 +118,7 @@ async fn activity_socket_routes_committed_writes_only_to_the_owning_tenant() {
         .iter()
         .filter(|edge| edge["kind"] == "storage")
         .collect();
-    assert_eq!(edges.len(), connectors.len() + 2);
+    assert_eq!(edges.len(), connectors.len() + 3);
     let owner_meetings = edges
         .iter()
         .find(|edge| edge["from"] == "meetings")

@@ -263,6 +263,7 @@ async fn ensure_topology(
     if let Some(data) = data {
         return Ok(data);
     }
+    state.service.finance().instance(tenant).await?;
     state.service.meetings().instance(tenant).await?;
     state.service.timeline_instance(tenant).await?;
     load_topology(state, tenant)
@@ -285,16 +286,23 @@ async fn load_topology(
             .iter()
             .find_map(|edge| edge.storage_instance(module))
     };
-    let (Some(meeting_instance), Some(timeline_instance)) = (
+    let (Some(meeting_instance), Some(timeline_instance), Some(finance_instance)) = (
+        instance(vox_core::finance::MODULE),
         instance(vox_core::meetings::MODULE),
         instance(vox_core::timeline::MODULE),
     ) else {
         return Ok((tenant, None));
     };
-    let providers = state.service.provider_availability();
+    let mut providers = state.service.provider_availability();
+    if providers["fold"] == true {
+        providers["fold_connected"] = state.service.fold_status(tenant).await?["connected"].clone();
+    }
     let (mut modules, mut edges) =
         vox_core::module_catalog(providers, state.agent.is_some(), timeline_instance);
     for module in &mut modules {
+        if module["id"] == vox_core::finance::MODULE {
+            module["instance_id"] = json!(finance_instance);
+        }
         if module["id"] == vox_core::meetings::MODULE {
             module["instance_id"] = json!(meeting_instance);
         }
@@ -835,6 +843,43 @@ struct Callback {
     code: Option<String>,
 }
 
+async fn fold_start(
+    State(state): State<AppState>,
+    Tenant(tenant): Tenant,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    Ok(Json(state.service.fold_start(tenant).await?))
+}
+async fn fold_status(
+    State(state): State<AppState>,
+    Tenant(tenant): Tenant,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    Ok(Json(state.service.fold_status(tenant).await?))
+}
+async fn fold_disconnect(
+    State(state): State<AppState>,
+    Tenant(tenant): Tenant,
+) -> Result<StatusCode, ApiError> {
+    state.service.fold_disconnect(tenant).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+async fn fold_sync(
+    State(state): State<AppState>,
+    Tenant(tenant): Tenant,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    Ok(Json(
+        json!({"changed":state.service.fold_sync(tenant).await?}),
+    ))
+}
+async fn fold_callback(State(state): State<AppState>, Query(query): Query<Callback>) -> Response {
+    callback_response(
+        "Fold",
+        state
+            .service
+            .fold_callback(&query.state, query.code.as_deref())
+            .await,
+    )
+}
+
 async fn spotify_callback(
     State(state): State<AppState>,
     Query(query): Query<Callback>,
@@ -1104,6 +1149,13 @@ fn app(state: AppState) -> Router {
         .merge(timeline_api::routes())
         .route("/v1/canvas/activity", get(activity_socket::connect))
         .route("/v1/connector-accounts/{provider}/start", post(oauth_start))
+        .route("/v1/connector-accounts/fold/start", post(fold_start))
+        .route(
+            "/v1/connector-accounts/fold/status",
+            get(fold_status).delete(fold_disconnect),
+        )
+        .route("/v1/connector-accounts/fold/refresh", post(fold_sync))
+        .route(vox_core::connections::fold::CALLBACK, get(fold_callback))
         .route(CALLBACK, get(spotify_callback))
         .route(REGISTERED_SPOTIFY_CALLBACK, get(spotify_callback))
         .route(GOOGLE_CALLBACK, get(google_callback))
@@ -1256,6 +1308,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let agent = Agent::from_env()?.map(Arc::new);
     let storage = connect_storage(&admin, &runtime).await?;
     vox_core::timeline::Timeline::initialize(&storage).await?;
+    vox_core::finance::Finance::initialize(&storage).await?;
     vox_core::meetings::Meetings::initialize(&storage).await?;
     vox_core::tasks::Tasks::initialize(&storage).await?;
     vox_core::connections::playstation_history::initialize(&storage).await?;
@@ -1268,6 +1321,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .with_activity_providers(github::Client::new()?, steam),
     );
     service.watch_task_effort();
+    tokio::spawn(Arc::clone(&service).poll_fold());
     tokio::spawn(Arc::clone(&service).poll_daily_connectors());
     tokio::spawn(Arc::clone(&service).poll_module_links());
     let transcriber = env::var("ASSEMBLY_AI_API_KEY")

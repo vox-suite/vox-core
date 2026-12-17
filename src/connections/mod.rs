@@ -5,6 +5,7 @@ mod daily;
 pub mod desktop_voice;
 mod dispatch;
 mod effort;
+pub mod fold;
 mod functions;
 pub mod meeting_access;
 mod oauth_link;
@@ -217,6 +218,10 @@ impl ConnectionService {
     pub fn tasks(&self) -> crate::tasks::Tasks<'_> {
         crate::tasks::Tasks::from_host(&self.storage)
     }
+    pub fn finance(&self) -> crate::finance::Finance<'_> {
+        crate::finance::Finance(&self.storage)
+    }
+
     pub fn meetings(&self) -> crate::meetings::Meetings<'_> {
         crate::meetings::Meetings(&self.storage)
     }
@@ -527,6 +532,13 @@ pub(crate) fn connector_event(
     resource: &str,
     export: Option<&str>,
 ) -> Option<(&'static str, &'static str)> {
+    if module == crate::finance::MODULE
+        && resource == crate::finance::RESOURCE
+        && export.is_none_or(|id| id == "activity")
+    {
+        use vox_connections::ModuleFunction;
+        return Some((crate::finance::MODULE, crate::finance::Emit::FUNCTION.id));
+    }
     if module == crate::meetings::MODULE
         && resource == crate::meetings::RESOURCE
         && export.is_none_or(|export| export == crate::meetings::ACTIVITY_EXPORT)

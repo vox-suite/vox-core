@@ -2,6 +2,7 @@ pub mod activity;
 pub mod agent;
 mod changes;
 pub mod connections;
+pub mod finance;
 pub mod home;
 pub mod meetings;
 pub mod module_links;

@@ -1,0 +1,291 @@
+//! Finance is the only publisher of money activity. Connector credentials and
+//! source-specific payloads never enter the Timeline projection.
+use crate::{ScopedStorage, StorageHost, backend, stmt};
+use sea_orm::{ConnectionTrait, TransactionTrait};
+use serde_json::json;
+use uuid::Uuid;
+use vox_connections::{
+    ACTIVITY_SCHEMA, ActivityChange, ConnectorFunction, Export, Field, FieldType,
+    FunctionOperation, Manifest, ModelAccess, ModuleFunction, ModuleKind, ModuleSpec,
+    ProjectedRecord, Record, RegisteredFunction, Resource, Result, SourceOrder, Storage,
+    StorageAccess, StorageError, Upsert,
+};
+
+pub const MODULE: &str = "finance";
+pub(crate) const RESOURCE: &str = "transactions";
+
+pub struct Emit;
+impl ModuleFunction for Emit {
+    const MODULE: &'static str = MODULE;
+    const FUNCTION: ConnectorFunction = ConnectorFunction {
+        id: "emit_transaction",
+        label: "Publish transaction",
+        icon: "banknote",
+        purpose: "Show transaction direction and time on Timeline",
+        operation: FunctionOperation::Emit,
+        resource: Some(RESOURCE),
+        input_schema: "vox.record_committed.v1",
+        output_schema: "vox.record_change.v1",
+        event_export: None,
+        export_id: None,
+        model_access: ModelAccess::None,
+    };
+}
+pub struct Reconcile;
+impl ModuleFunction for Reconcile {
+    const MODULE: &'static str = MODULE;
+    const FUNCTION: ConnectorFunction = ConnectorFunction {
+        id: "reconcile_transactions",
+        label: "Reconcile transactions",
+        icon: "banknote",
+        purpose: "Save posted transactions once per source identity",
+        operation: FunctionOperation::Import,
+        resource: Some(RESOURCE),
+        input_schema: "finance.postings.v1",
+        output_schema: "finance.count.v1",
+        event_export: None,
+        export_id: None,
+        model_access: ModelAccess::None,
+    };
+}
+static FUNCTIONS: [RegisteredFunction; 2] = [
+    RegisteredFunction::new(&Emit),
+    RegisteredFunction::new(&Reconcile),
+];
+pub fn spec() -> ModuleSpec {
+    let fields = [
+        ("occurred_at", FieldType::Instant),
+        ("direction", FieldType::Text),
+        ("amount_minor", FieldType::Text),
+        ("currency", FieldType::Text),
+        ("merchant", FieldType::Text),
+        ("source", FieldType::Text),
+    ];
+    let mut spec = ModuleSpec::new(
+        Manifest {
+            module: MODULE.into(),
+            resources: vec![Resource {
+                name: RESOURCE.into(),
+                version: 1,
+                provider_keys: true,
+                fields: fields
+                    .into_iter()
+                    .map(|(name, kind)| {
+                        (
+                            name.into(),
+                            Field {
+                                kind,
+                                required: true,
+                                nullable: false,
+                                meaning: None,
+                                choices: vec![],
+                                fields: None,
+                                items: None,
+                            },
+                        )
+                    })
+                    .collect(),
+            }],
+        },
+        "Finance",
+        "Reconcile bank and card transactions and share activity with Timeline",
+        ModuleKind::Module,
+    );
+    spec.storage.push(StorageAccess {
+        resource: RESOURCE.into(),
+        read: true,
+        write: true,
+        delete: false,
+        purpose: "Store reconciled transactions for this account",
+    });
+    spec.exports.push(Export {
+        id: "activity",
+        resource: RESOURCE.into(),
+        schema: ACTIVITY_SCHEMA,
+        fields: vec!["occurred_at", "direction"],
+        purpose: "Show direction and time only",
+        activity: None,
+    });
+    spec.functions = &FUNCTIONS;
+    spec
+}
+
+pub(crate) fn project(record: Record) -> Result<ActivityChange> {
+    let title = match record.data.get("direction").and_then(|v| v.as_str()) {
+        Some("debit") => "Money out",
+        Some("credit") => "Money in",
+        _ => return Err(StorageError::Backend),
+    };
+    let time = record
+        .data
+        .get("occurred_at")
+        .ok_or(StorageError::Backend)?;
+    Ok(ActivityChange::Upsert(ProjectedRecord {
+        receipt: record.receipt,
+        data: [
+            ("title".into(), json!(title)),
+            ("occurred_at".into(), time.clone()),
+        ]
+        .into_iter()
+        .collect(),
+    }))
+}
+
+pub struct Finance<'a>(pub(crate) &'a StorageHost);
+impl Finance<'_> {
+    pub async fn initialize(host: &StorageHost) -> Result<()> {
+        host.provision(&spec().manifest()).await
+    }
+    async fn scope(&self, tenant: Uuid) -> Result<ScopedStorage> {
+        let tx = self.0.admin.begin().await.map_err(backend)?;
+        tx.query_one(stmt(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1,0))",
+            [format!("finance:{tenant}").into()],
+        ))
+        .await
+        .map_err(backend)?;
+        let scope = match self.0.active_module_scope(&tx, tenant, MODULE).await? {
+            Some(scope) => scope,
+            None => {
+                self.0
+                    .grant_installed_module_in(&tx, tenant, MODULE)
+                    .await?
+            }
+        };
+        tx.commit().await.map_err(backend)?;
+        Ok(scope)
+    }
+    pub async fn instance(&self, tenant: Uuid) -> Result<Uuid> {
+        Ok(self.scope(tenant).await?.instance_id())
+    }
+    pub(crate) async fn ingest(&self, tenant: Uuid, rows: Vec<Posting>) -> Result<usize> {
+        crate::modules::spec(MODULE)
+            .ok_or(StorageError::Denied)?
+            .function::<Reconcile>()?;
+        let scope = self.scope(tenant).await?;
+        let fence = scope.begin_sync().await?;
+        let mut changed = 0;
+        for row in rows {
+            match scope.upsert(RESOURCE, row.upsert(fence)).await {
+                Ok(saved) => changed += usize::from(saved.changed),
+                Err(StorageError::Deleted) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(changed)
+    }
+}
+
+pub(crate) struct Posting {
+    pub id: String,
+    pub occurred_at: chrono::DateTime<chrono::Utc>,
+    pub amount_minor: i64,
+    pub direction: &'static str,
+    pub merchant: String,
+}
+impl Posting {
+    fn upsert(self, fence: i64) -> Upsert {
+        Upsert {
+            schema_version: 1,
+            provider_key: format!("fold:{}", self.id),
+            order: SourceOrder::Fence(fence),
+            data: [
+                ("occurred_at".into(), json!(self.occurred_at)),
+                ("direction".into(), json!(self.direction)),
+                ("amount_minor".into(), json!(self.amount_minor.to_string())),
+                ("currency".into(), json!("INR")),
+                ("merchant".into(), json!(self.merchant)),
+                ("source".into(), json!("fold")),
+            ]
+            .into_iter()
+            .collect(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connections::ConnectionService;
+    #[tokio::test]
+    #[ignore = "isolated Postgres"]
+    async fn tenant_scoped_replay_and_private_timeline() {
+        let storage = StorageHost::connect(
+            &std::env::var("VOX_TEST_ADMIN_URL").unwrap(),
+            &std::env::var("VOX_TEST_RUNTIME_URL").unwrap(),
+        )
+        .await
+        .unwrap();
+        Finance::initialize(&storage).await.unwrap();
+        crate::timeline::Timeline::initialize(&storage)
+            .await
+            .unwrap();
+        let tenant = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        storage
+            .admin
+            .execute(stmt(
+                "INSERT INTO auth.users(id) VALUES ($1),($2)",
+                [tenant.into(), other.into()],
+            ))
+            .await
+            .unwrap();
+        let service = ConnectionService::new(storage, &[4; 32], None, None).unwrap();
+        let finance = service.finance();
+        let instance = finance.instance(tenant).await.unwrap();
+        let links = service.module_links();
+        let purchase = |id: &str| Posting {
+            id: id.into(),
+            occurred_at: "2026-12-15T09:00:00Z".parse().unwrap(),
+            direction: "debit",
+            merchant: "Private merchant".into(),
+            amount_minor: 194832,
+        };
+        assert_eq!(
+            finance.ingest(tenant, vec![purchase("one")]).await.unwrap(),
+            1
+        );
+        assert_eq!(
+            finance.ingest(tenant, vec![purchase("one")]).await.unwrap(),
+            0
+        );
+        assert!(links.timeline_inputs(tenant).await.unwrap().is_empty());
+        let request = || {
+            serde_json::from_value(json!({"source":{"module":"finance","instance_id":instance,"export":"activity"},"target_module":"timeline","input":"activity"})).unwrap()
+        };
+        assert!(links.create(other, request()).await.is_err());
+        let link = links.create(tenant, request()).await.unwrap();
+        links.deliver().await.unwrap();
+        let active = links.timeline_inputs(tenant).await.unwrap();
+        let timeline = service.timeline();
+        let page = timeline
+            .query(tenant, Default::default(), &active)
+            .await
+            .unwrap();
+        assert_eq!(page["events"].as_array().unwrap().len(), 1);
+        assert!(!page.to_string().contains("Private merchant"));
+        assert!(!page.to_string().contains("194832"));
+        assert!(page.to_string().contains("Money out"));
+        assert_eq!(
+            finance
+                .ingest(tenant, vec![purchase("one"), purchase("two")])
+                .await
+                .unwrap(),
+            1
+        );
+        links.deliver().await.unwrap();
+        assert_eq!(
+            timeline
+                .query(tenant, Default::default(), &active)
+                .await
+                .unwrap()["events"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(links.timeline_inputs(other).await.unwrap().is_empty());
+        links.delete(tenant, link.id).await.unwrap();
+        assert!(links.timeline_inputs(tenant).await.unwrap().is_empty());
+    }
+}
