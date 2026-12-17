@@ -9,6 +9,7 @@ fixture="$bundle/verification"
 cat > "$bundle/core.env" <<'CONFIG'
 SPOTIFY_CLIENT_ID=fixture-client
 SPOTIFY_REDIRECT_URI=http://127.0.0.1:8787/v1/connectors/spotify/callback
+FOLD_REDIRECT_URI=https://api.example.test/v1/connectors/fold/callback
 GOOGLE_CONNECTOR_REDIRECT_URI=https://api.example.test/v1/connectors/google/callback
 GOOGLE_CLIENT_ID=google-fixture.apps.googleusercontent.com
 GOOGLE_CLIENT_SECRET=google-fixture

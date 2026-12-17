@@ -59,9 +59,11 @@ def verify(core, bridge, test_fixtures):
             "providers": {
                 "spotify": True, "playstation": True, "google_calendar": True,
                 "gmail": True, "devrev": True, "github": True, "steam": True,
-                "youtube": True,
+                "youtube": True, "fold": True,
             },
         }
+        request(f"{accounts_api}/fold/status", 401)
+        assert json.loads(request(f"{accounts_api}/fold/status", headers=user)) == {"connected": False}
         setup = json.loads(request(f"{accounts_api}/spotify/start", headers=user, method="POST"))
         authorize = urlparse(setup["url"])
         assert authorize.netloc == "accounts.spotify.com"
