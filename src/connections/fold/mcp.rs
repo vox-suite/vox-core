@@ -121,6 +121,8 @@ async fn read_transactions(http: Client, token: &str, endpoint: &str) -> Result<
         args["end_date"] = (today + chrono::Duration::days(1)).to_string().into();
     }
     let mut out = Vec::new();
+    let mut expected = None;
+    let mut seen = std::collections::HashSet::new();
     for page in 0..50 {
         let res = client
             .rpc(
@@ -130,12 +132,20 @@ async fn read_transactions(http: Client, token: &str, endpoint: &str) -> Result<
             )
             .await?;
         let data = payload(&res)?;
-        let rows = data
-            .as_array()
-            .or_else(|| data["transactions"].as_array())
-            .ok_or(Error::Unavailable)?;
+        // Fold reports the match count on page one and zero on cursor pages.
+        if page == 0 {
+            expected = data["total_matched"].as_u64();
+        }
+        let rows = page_rows(&data)?;
         for row in rows {
-            out.push(posting(row).ok_or(Error::Unavailable)?)
+            let entry = posting(row).ok_or_else(|| {
+                tracing::warn!("Fold returned an unsupported transaction format");
+                Error::Unavailable
+            })?;
+            if !seen.insert(entry.id.clone()) {
+                return Err(Error::Unavailable);
+            }
+            out.push(entry);
         }
         if let Some(cursor) = data["next_cursor"].as_str().filter(|s| !s.is_empty()) {
             if fields.get("cursor").is_none() || args["cursor"] == cursor {
@@ -150,11 +160,33 @@ async fn read_transactions(http: Client, token: &str, endpoint: &str) -> Result<
             }
             args["page"] = (page + 2).into();
         } else {
+            if expected.is_some_and(|n| n != out.len() as u64) {
+                tracing::warn!("Incomplete Fold transaction page sequence");
+                return Err(Error::Unavailable);
+            }
             return Ok(out);
         }
     }
     Err(Error::Unavailable)
 }
+fn page_rows(data: &Value) -> Result<&[Value]> {
+    let rows = match data.get("transactions") {
+        Some(Value::Null) if data["count"] == 0 => &[][..],
+        value => value
+            .unwrap_or(data)
+            .as_array()
+            .ok_or(Error::Unavailable)?
+            .as_slice(),
+    };
+    if data["count"]
+        .as_u64()
+        .is_some_and(|n| n != rows.len() as u64)
+    {
+        return Err(Error::Unavailable);
+    }
+    Ok(rows)
+}
+
 fn payload(v: &Value) -> Result<Value> {
     if !v["structuredContent"].is_null() {
         return Ok(v["structuredContent"].clone());
@@ -177,7 +209,8 @@ fn posting(v: &Value) -> Option<Posting> {
         return None;
     }
     let occurred_at = v
-        .get("occurred_at")
+        .get("date")
+        .or_else(|| v.get("occurred_at"))
         .or_else(|| v.get("transaction_date"))
         .or_else(|| v.get("timestamp"))?
         .as_str()?
@@ -206,8 +239,9 @@ fn posting(v: &Value) -> Option<Posting> {
     if minor <= Decimal::ZERO || !minor.fract().is_zero() {
         return None;
     }
-    let merchant = v["merchant"]
+    let merchant = v["merchant_name"]
         .as_str()
+        .or_else(|| v["merchant"].as_str())
         .or_else(|| v["merchant"]["name"].as_str())
         .unwrap_or("")
         .chars()
@@ -239,8 +273,8 @@ mod tests {
                     assert_eq!(v["params"]["name"],"list_transactions");
                     let second=v["params"]["arguments"]["cursor"]=="next";
                     json!({"structuredContent":{
-                        "transactions":[{"id":if second{"two"}else{"one"},"amount":"99.99","currency":"INR","type":"debit","timestamp":"2026-12-15T09:00:00Z"}],
-                        "next_cursor":if second{None}else{Some("next")}
+                        "transactions":[{"id":if second{"two"}else{"one"},"amount":99.99,"currency":"INR","type":"DEBIT","date":"2026-12-15T09:00:00Z","merchant_name":"Coffee shop"}],
+                        "count":1,"total_matched":if second{0}else{2},"next_cursor":if second{None}else{Some("next")}
                     }})
                 }
                 _=>panic!("unexpected RPC")
@@ -256,7 +290,29 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_ne!(rows[0].id, rows[1].id);
         assert_eq!(rows[0].amount_minor, 9999);
+        assert_eq!(rows[0].merchant, "Coffee shop");
         task.abort();
+    }
+    #[test]
+    fn fold_credit_with_nullable_merchant() {
+        let row = json!({"id":"txn2","type":"CREDIT","currency":"INR","amount":12,
+            "date":"2026-12-15T10:30:00Z","merchant_name":null,"narration":"private"});
+        let p = posting(&row).expect("Fold date is an RFC3339 timestamp");
+        assert_eq!(p.direction, "credit");
+        assert_eq!(p.amount_minor, 1200);
+        assert_eq!(p.merchant, "");
+        assert_eq!(p.occurred_at.to_rfc3339(), "2026-12-15T10:30:00+00:00");
+    }
+    #[test]
+    fn empty_and_truncated_pages_are_distinct() {
+        assert!(
+            page_rows(&json!({"transactions":null,"count":0}))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(page_rows(&json!({"transactions":null,"count":1})).is_err());
+        assert!(page_rows(&json!({"transactions":[],"count":1})).is_err());
+        assert!(page_rows(&json!({"count":0})).is_err());
     }
     #[test]
     fn exact_inr_and_timestamp() {
