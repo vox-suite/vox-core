@@ -263,6 +263,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(page["events"].as_array().unwrap().len(), 1);
+        let filtered = timeline
+            .query(
+                tenant,
+                crate::timeline::Query {
+                    source: Some(MODULE.into()),
+                    ..Default::default()
+                },
+                &active,
+            )
+            .await
+            .unwrap();
+        assert_eq!(filtered, page);
         assert!(!page.to_string().contains("Private merchant"));
         assert!(!page.to_string().contains("194832"));
         assert!(page.to_string().contains("Money out"));

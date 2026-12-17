@@ -286,11 +286,13 @@ async fn load_topology(
             .iter()
             .find_map(|edge| edge.storage_instance(module))
     };
-    let (Some(meeting_instance), Some(timeline_instance), Some(finance_instance)) = (
-        instance(vox_core::finance::MODULE),
-        instance(vox_core::meetings::MODULE),
-        instance(vox_core::timeline::MODULE),
-    ) else {
+    let Some(finance_instance) = instance(vox_core::finance::MODULE) else {
+        return Ok((tenant, None));
+    };
+    let Some(meeting_instance) = instance(vox_core::meetings::MODULE) else {
+        return Ok((tenant, None));
+    };
+    let Some(timeline_instance) = instance(vox_core::timeline::MODULE) else {
         return Ok((tenant, None));
     };
     let mut providers = state.service.provider_availability();

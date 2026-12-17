@@ -324,6 +324,7 @@ impl TimelineReader {
         if input.source.as_ref().is_some_and(|source| {
             source != MODULE
                 && source != crate::meetings::MODULE
+                && source != crate::finance::MODULE
                 && crate::connections::Provider::for_module(source).is_none()
         }) {
             return Err(invalid("unknown Timeline source"));

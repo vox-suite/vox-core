@@ -32,6 +32,9 @@ async fn activity_socket_routes_committed_writes_only_to_the_owning_tenant() {
     let admin = env::var("VOX_TEST_ADMIN_URL").unwrap();
     let runtime = env::var("VOX_TEST_RUNTIME_URL").unwrap();
     let storage = StorageHost::connect(&admin, &runtime).await.unwrap();
+    vox_core::meetings::Meetings::initialize(&storage)
+        .await
+        .unwrap();
     vox_core::finance::Finance::initialize(&storage)
         .await
         .unwrap();
@@ -106,6 +109,19 @@ async fn activity_socket_routes_committed_writes_only_to_the_owning_tenant() {
     assert_eq!(observer_edges.len(), 3);
     assert!(observer_edges.iter().any(|edge| edge["from"] == "finance"));
     assert!(observer_edges.iter().any(|edge| edge["from"] == "timeline"));
+    for name in ["finance", "meetings", "timeline"] {
+        let module = observer_topology["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == name)
+            .unwrap();
+        let binding = observer_edges.iter().find(|e| e["from"] == name).unwrap();
+        assert_eq!(
+            module["instance_id"], binding["instance_id"],
+            "{name} storage binding"
+        );
+    }
     let observer_meetings = observer_edges
         .iter()
         .find(|edge| edge["from"] == "meetings")
