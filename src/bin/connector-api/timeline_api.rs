@@ -24,9 +24,23 @@ pub(super) fn routes() -> Router<AppState> {
             .route("/events/query", post(query))
             .route("/events/days", post(days))
             .route("/events/counts", post(counts))
+            .route("/events/{id}/transaction", get(transaction))
             .route("/events", post(create))
             .route("/events/{id}", patch(update).delete(delete)),
     )
+}
+
+async fn transaction(
+    State(state): State<AppState>,
+    Tenant(tenant): Tenant,
+    Path(id): Path<Uuid>,
+) -> Result<([(&'static str, &'static str); 1], Json<Value>), ApiError> {
+    let details = state
+        .service
+        .finance()
+        .transaction_details(tenant, id)
+        .await?;
+    Ok(([("cache-control", "private, no-store")], Json(details)))
 }
 
 async fn groups(State(state): State<AppState>, Tenant(_): Tenant) -> Json<Value> {

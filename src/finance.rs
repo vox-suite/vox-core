@@ -48,7 +48,25 @@ impl ModuleFunction for Reconcile {
         model_access: ModelAccess::None,
     };
 }
-static FUNCTIONS: [RegisteredFunction; 2] = [
+pub struct TransactionDetails;
+impl ModuleFunction for TransactionDetails {
+    const MODULE: &'static str = MODULE;
+    const FUNCTION: ConnectorFunction = ConnectorFunction {
+        id: "transaction_details",
+        label: "Transaction details",
+        icon: "banknote",
+        purpose: "Show amount and counterparty for a selected Timeline event",
+        operation: FunctionOperation::Read,
+        resource: Some(RESOURCE),
+        input_schema: "finance.timeline_event_id.v1",
+        output_schema: "finance.transaction_details.v1",
+        event_export: None,
+        export_id: None,
+        model_access: ModelAccess::None,
+    };
+}
+static FUNCTIONS: [RegisteredFunction; 3] = [
+    RegisteredFunction::new(&TransactionDetails),
     RegisteredFunction::new(&Emit),
     RegisteredFunction::new(&Reconcile),
 ];
@@ -158,6 +176,42 @@ impl Finance<'_> {
     pub async fn instance(&self, tenant: Uuid) -> Result<Uuid> {
         Ok(self.scope(tenant).await?.instance_id())
     }
+    // Resolve one visible event on demand. Keep financial details out of activity exports.
+    pub async fn transaction_details(
+        &self,
+        tenant: Uuid,
+        event: Uuid,
+    ) -> Result<serde_json::Value> {
+        crate::modules::spec(MODULE)
+            .ok_or(StorageError::Denied)?
+            .function::<TransactionDetails>()?;
+        let (instance, id, link) = crate::timeline::Timeline::new(self.0)
+            .finance_reference(tenant, event)
+            .await?;
+        let scope = self.scope(tenant).await?;
+        if scope.instance_id() != instance {
+            return Err(StorageError::NotFound);
+        }
+        let row = scope
+            .get(RESOURCE, id)
+            .await?
+            .ok_or(StorageError::NotFound)?;
+        if !crate::module_links::ModuleLinks(self.0)
+            .timeline_inputs(tenant)
+            .await?
+            .contains(&link)
+        {
+            return Err(StorageError::NotFound);
+        }
+        Ok(json!({
+            "amount_minor": row.data["amount_minor"],
+            "currency": row.data["currency"],
+            "direction": row.data["direction"],
+            "merchant": row.data["merchant"],
+            "source": row.data["source"],
+        }))
+    }
+
     pub(crate) async fn ingest(&self, tenant: Uuid, rows: Vec<Posting>) -> Result<usize> {
         crate::modules::spec(MODULE)
             .ok_or(StorageError::Denied)?
@@ -275,6 +329,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(filtered, page);
+        let event = serde_json::from_value(page["events"][0]["event"]["id"].clone()).unwrap();
+        assert_eq!(
+            finance.transaction_details(tenant, event).await.unwrap(),
+            json!({
+                "amount_minor":"194832","currency":"INR","direction":"debit","merchant":"Private merchant","source":"fold"
+            })
+        );
+        assert!(finance.transaction_details(other, event).await.is_err());
         assert!(!page.to_string().contains("Private merchant"));
         assert!(!page.to_string().contains("194832"));
         assert!(page.to_string().contains("Money out"));
@@ -298,6 +360,7 @@ mod tests {
         );
         assert!(links.timeline_inputs(other).await.unwrap().is_empty());
         links.delete(tenant, link.id).await.unwrap();
+        assert!(finance.transaction_details(tenant, event).await.is_err());
         assert!(links.timeline_inputs(tenant).await.unwrap().is_empty());
     }
 }

@@ -603,6 +603,37 @@ impl Timeline<'_> {
         Ok(())
     }
 
+    pub(crate) async fn finance_reference(
+        &self,
+        tenant: Uuid,
+        id: Uuid,
+    ) -> Result<(Uuid, Uuid, Uuid)> {
+        let event = self
+            .scope(tenant)
+            .await?
+            .get(RESOURCE, id)
+            .await?
+            .ok_or(StorageError::NotFound)?;
+        if event.data.get("source_module").and_then(Value::as_str) != Some(crate::finance::MODULE)
+            || event.data.get("source_withdrawn") == Some(&Value::Bool(true))
+        {
+            return Err(StorageError::NotFound);
+        }
+        let reference = |field: &str| {
+            event
+                .data
+                .get(field)
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse().ok())
+                .ok_or(StorageError::NotFound)
+        };
+        Ok((
+            reference("source_instance")?,
+            reference("source_record")?,
+            reference("input_link")?,
+        ))
+    }
+
     pub async fn delete(&self, tenant: Uuid, id: Uuid, allowed_links: &[Uuid]) -> Result<()> {
         let scope = self.scope(tenant).await?;
         let record = scope
