@@ -1,0 +1,10 @@
+services:
+  core:
+    environment:
+      VOX_ACTIVITY_UDP_BIND: 0.0.0.0:4433
+      VOX_ACTIVITY_CERT: /run/activity/fullchain.pem
+      VOX_ACTIVITY_KEY: /run/activity/privkey.pem
+    ports:
+      - "4433:4433/udp"
+    volumes:
+      - ${VOX_ACTIVITY_TLS_DIR:?}:/run/activity:ro

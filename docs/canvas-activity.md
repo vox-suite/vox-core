@@ -2,13 +2,27 @@
 
 The graph shows configured dependencies. Activity lights up a dependency when Core observes an operation on it. Desktop matches the event's ordered `from` and `to` node IDs to an existing edge. The event cannot create an edge.
 
-## First release
+## Delivery
 
-In Supabase auth mode, Desktop opens one authenticated WebSocket to `/v1/canvas/activity`. Each event carries an ID, source, destination, operation, and count. Core keeps the authenticated user ID on the server and sends events only to that user's connection. Connector records and credentials stay out of the stream.
+In Supabase auth mode, Desktop prefers WebTransport and falls back to WebSocket at `/v1/canvas/activity`. Each storage event carries an ID, source, destination, operation, and count. Core keeps the authenticated user ID on the server and sends events only to that user's connection. Connector records and credentials stay out of the stream.
 
 Spotify and PlayStation publish storage activity after Postgres commits a changed record. Identical writes and failed transactions skip the pulse. Core batches updates per route in 250 ms windows and limits how much it buffers. Desktop animates just the affected edge and keeps at most one pulse running per edge. On reconnect it refreshes the account snapshot. During a disconnect it polls for sync status. The stream is transient, and Postgres remains the source for the latest recorded write.
 
-The activity bus lives in one Core process. Before running connector workers separately or adding Core replicas, move delivery onto a shared stream sourced from the committed change log. The payload and canvas routing can stay the same if WebTransport becomes useful.
+The activity bus lives in one Core process. Before running connector workers separately or adding Core replicas, move delivery onto a shared stream sourced from the committed change log. Both transports share the same events and account checks.
+
+## Native client contract
+
+Desktop and future Android clients can subscribe with HTTP/3 WebTransport at `https://api.callvox.in:4433/v1/canvas/activity`. Use a verified TLS connection and the `Authorization: Bearer <Supabase access token>` CONNECT header. Never send credentials in a URL. Core authenticates the token before accepting the session and derives the account from it. No subscription message is needed.
+
+Core opens a single reliable unidirectional stream. Read UTF-8 JSON objects separated by LF. A blank line signals readiness, then serves as a heartbeat every 20 seconds. Ignore unknown event types. Desktop limits lines to 64 KiB and falls back to the authenticated WebSocket on the normal API port if the stream does not open within three seconds. WebSocket sends the same JSON in text frames with protocol pings.
+
+For Tasks, match `type=canvas_activity`, `from=tasks`, `to=database` and `operation=storage.write` or `storage.delete`. Fetch the current list with an authorized GET to `/v1/connector-accounts/tasks`. Events carry no task titles or descriptions. If another event arrives while reading, schedule one additional read. Refresh on every connection, including the first. A connection lasts at most five minutes or until token expiry. Reconnect with a current token, discard the connection on sign-out and reconcile on foreground entry. There is no replay cursor. Desktop retains its periodic refresh for missed events and time-based expiry.
+
+## Operator setup
+
+The production overlay is opt-in. Place the API hostname's PEM certificate chain and private key in `$VOX_DEPLOY_ROOT/activity-tls/fullchain.pem` and `privkey.pem` (default root `$HOME/vox`). Restrict the key to the operator and container user 65532. Keep both files outside the release bundle. Allow inbound UDP 4433 to Core, create the marker file `$VOX_DEPLOY_ROOT/webtransport.enabled`, and run the normal release. The overlay mounts only this directory read-only. Restart Core after certificate rotation. Remove the marker and redeploy to disable the listener. The existing TCP reverse proxy continues serving HTTP and WebSocket.
+
+For standalone Core set `VOX_ACTIVITY_UDP_BIND`, `VOX_ACTIVITY_CERT` and `VOX_ACTIVITY_KEY`. For a custom HTTPS connector host set `VOX_ACTIVITY_UDP_PORT` on Desktop at build time or runtime. Desktop uses 4433 on api.callvox.in and skips WebTransport on custom hosts unless configured. Port 0 forces WebSocket.
 
 ## Next routes
 

@@ -1385,6 +1385,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bind = env::var("VOX_CONNECTOR_BIND").unwrap_or_else(|_| "127.0.0.1:8787".into());
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     eprintln!("Connector API listening on {bind}");
+    activity_socket::start_http3(state.clone()).await?;
     axum::serve(listener, app(state)).await?;
     Ok(())
 }

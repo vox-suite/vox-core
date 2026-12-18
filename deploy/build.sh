@@ -37,6 +37,6 @@ done
 cp "$core"/supabase/migrations/*.sql "$bundle/migrations/"
 git -C "$shared" show "$bridge_shared_rev:crates/vox-db/migrations/2026-11-05-113708-0000_create_voice_sessions/up.sql" \
   > "$bundle/migrations/20261105000000_voice_sessions.sql"
-cp "$core/deploy/"{compose.yaml,gcloud-env.py,migrate.sh,smoke.py,release.sh,supabase-ca.crt} "$bundle/"
+cp "$core/deploy/"{compose.yaml,compose.webtransport.yaml,gcloud-env.py,migrate.sh,smoke.py,release.sh,supabase-ca.crt} "$bundle/"
 printf 'VOX_CORE_IMAGE=vox-core:%s-%s\nVOX_BRIDGE_IMAGE=vox-bridge:%s-%s\n' "$core_rev" "$arch" "$bridge_rev" "$arch" > "$bundle/images.env"
 docker save "vox-core:$core_rev-$arch" "vox-bridge:$bridge_rev-$arch" | gzip > "$bundle/images.tar.gz"

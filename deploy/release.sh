@@ -15,8 +15,13 @@ previous=$(readlink "$root/current" || true)
 compose() {
   local release=$1
   shift
+  local files=(-f "$release/compose.yaml")
+  if [[ -f "$root/webtransport.enabled" && -f "$release/compose.webtransport.yaml" ]]; then
+    export VOX_ACTIVITY_TLS_DIR="$root/activity-tls"
+    files+=(-f "$release/compose.webtransport.yaml")
+  fi
   docker compose --project-name vox --env-file "$release/stack.env" \
-    --env-file "$release/images.env" -f "$release/compose.yaml" "$@"
+    --env-file "$release/images.env" "${files[@]}" "$@"
 }
 
 gzip -dc "$bundle/images.tar.gz" | docker load

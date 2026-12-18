@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+wtransport = { version = "0.7.2", default-features = false, features = ["ring"] }
 futures-util = "0.3"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws"] }
@@ -30,3 +31,4 @@ jsonschema = { version = "0.57.0", default-features = false }
 
 [dev-dependencies]
 tokio-tungstenite = "0.29"
+wtransport = { version = "0.7.2", features = ["self-signed"] }

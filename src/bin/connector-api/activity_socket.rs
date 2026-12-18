@@ -30,10 +30,20 @@ pub(super) async fn connect(
     upgrade: WebSocketUpgrade,
 ) -> Response {
     let receiver = state.service.subscribe_activity();
-    // Tenant already validated the token with Supabase before this handler runs.
-    let expiry = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
+    let lifetime = session_lifetime(
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|h| h.to_str().ok()),
+    );
+    upgrade
+        .max_message_size(1024)
+        .max_frame_size(1024)
+        .on_upgrade(move |socket| stream(Channel::Socket(socket), tenant, receiver, lifetime))
+}
+
+// Both handlers validate with Supabase before using exp to shorten the session.
+fn session_lifetime(authorization: Option<&str>) -> Duration {
+    let expiry = authorization
         .and_then(|value| value.split('.').nth(1))
         .and_then(|payload| URL_SAFE_NO_PAD.decode(payload).ok())
         .and_then(|payload| serde_json::from_slice::<serde_json::Value>(&payload).ok())
@@ -45,21 +55,132 @@ pub(super) async fn connect(
                 .clamp(0, 300) as u64
         })
         .unwrap_or(300);
-    upgrade
-        .max_message_size(1024)
-        .max_frame_size(1024)
-        .on_upgrade(move |socket| stream(socket, tenant, receiver, Duration::from_secs(seconds)))
+    Duration::from_secs(seconds)
 }
 
-async fn send(socket: &mut WebSocket, message: Message) -> bool {
-    matches!(
-        timeout(Duration::from_secs(3), socket.send(message)).await,
-        Ok(Ok(()))
+enum Channel {
+    Socket(WebSocket),
+    Http3(wtransport::Connection, wtransport::SendStream),
+}
+
+impl Channel {
+    async fn alive(&mut self) -> bool {
+        match self {
+            Self::Socket(socket) => matches!(
+                socket.recv().await,
+                Some(Ok(Message::Pong(_) | Message::Ping(_)))
+            ),
+            Self::Http3(connection, _) => {
+                connection.closed().await;
+                false
+            }
+        }
+    }
+
+    async fn send(&mut self, data: Option<String>) -> bool {
+        timeout(Duration::from_secs(3), async {
+            match self {
+                Self::Socket(socket) => socket
+                    .send(match data {
+                        Some(json) => Message::Text(json.into()),
+                        None => Message::Ping(Vec::new().into()),
+                    })
+                    .await
+                    .is_ok(),
+                Self::Http3(_, stream) => {
+                    let mut line = data.unwrap_or_default();
+                    line.push('\n');
+                    stream.write_all(line.as_bytes()).await.is_ok()
+                }
+            }
+        })
+        .await
+        .unwrap_or(false)
+    }
+}
+
+pub(super) async fn start_http3(state: AppState) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(bind) = std::env::var_os("VOX_ACTIVITY_UDP_BIND") else {
+        return Ok(());
+    };
+    let identity = wtransport::Identity::load_pemfiles(
+        std::env::var("VOX_ACTIVITY_CERT")?,
+        std::env::var("VOX_ACTIVITY_KEY")?,
     )
+    .await?;
+    let config = wtransport::ServerConfig::builder()
+        .with_bind_address(bind.to_str().ok_or("invalid UDP address")?.parse()?)
+        .with_identity(identity)
+        .build();
+    let endpoint = wtransport::Endpoint::server(config)?;
+    eprintln!(
+        "Activity WebTransport listening on {}",
+        endpoint.local_addr()?
+    );
+    tokio::spawn(serve_http3(state, endpoint));
+    Ok(())
+}
+
+pub(super) async fn serve_http3(
+    state: AppState,
+    endpoint: wtransport::Endpoint<wtransport::endpoint::endpoint_side::Server>,
+) {
+    let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(256));
+    loop {
+        let incoming = endpoint.accept().await;
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            incoming.refuse();
+            continue;
+        };
+        let state = state.clone();
+        tokio::spawn(async move {
+            let _slot = slot;
+            if let Ok(Some((channel, tenant, receiver, lifetime))) =
+                timeout(Duration::from_secs(12), accept_http3(&state, incoming)).await
+            {
+                stream(channel, tenant, receiver, lifetime).await;
+            }
+        });
+    }
+}
+
+async fn accept_http3(
+    state: &AppState,
+    incoming: wtransport::endpoint::IncomingSession,
+) -> Option<(Channel, Uuid, broadcast::Receiver<TenantActivity>, Duration)> {
+    let request = incoming.await.ok()?;
+    if request.path() != "/v1/canvas/activity" {
+        request.not_found().await;
+        return None;
+    }
+    let authorization = request.headers().get("authorization").map(String::as_str);
+    let Some(token) = authorization
+        .and_then(|h| h.strip_prefix("Bearer "))
+        .filter(|s| !s.is_empty())
+    else {
+        request.forbidden().await;
+        return None;
+    };
+    let Ok(user) = super::SupabaseUser::authenticate(state, token).await else {
+        request.forbidden().await;
+        return None;
+    };
+    let lifetime = session_lifetime(authorization);
+    let receiver = state.service.subscribe_activity();
+    let connection = request.accept().await.ok()?;
+    let channel = open_http3(connection).await?;
+    Some((channel, user.id, receiver, lifetime))
+}
+
+async fn open_http3(connection: wtransport::Connection) -> Option<Channel> {
+    let mut output = connection.open_uni().await.ok()?.await.ok()?;
+    // Send a blank heartbeat immediately so the client can observe the stream.
+    output.write_all(b"\n").await.ok()?;
+    Some(Channel::Http3(connection, output))
 }
 
 async fn stream(
-    mut socket: WebSocket,
+    mut socket: Channel,
     tenant: Uuid,
     mut receiver: broadcast::Receiver<TenantActivity>,
     max_lifetime: Duration,
@@ -80,10 +201,10 @@ async fn stream(
         tokio::select! {
             _ = &mut lifetime => return,
             _ = heartbeat.tick() => {
-                if !send(&mut socket, Message::Ping(Vec::new().into())).await { return; }
+                if !socket.send(None).await { return; }
             }
-            incoming = socket.recv() => {
-                if !matches!(incoming, Some(Ok(Message::Pong(_) | Message::Ping(_)))) { return; }
+            alive = socket.alive() => {
+                if !alive { return; }
             }
             event = receiver.recv() => {
                 let Ok(event) = event else { return; };
@@ -108,7 +229,7 @@ async fn stream(
                     }
                     Activity::AgentTrace { .. } => {
                         let Ok(json) = serde_json::to_string(&event.activity) else { return; };
-                        if !send(&mut socket, Message::Text(json.into())).await { return; }
+                        if !socket.send(Some(json)).await { return; }
                     }
                 }
             }
@@ -121,7 +242,7 @@ async fn stream(
                     .chain(pending_meetings.drain().map(|id| Activity::MeetingChanged { id }))
                     .chain(status_changed.then_some(Activity::ConnectorStatus)) {
                     let Ok(json) = serde_json::to_string(&activity) else { return; };
-                    if !send(&mut socket, Message::Text(json.into())).await { return; }
+                    if !socket.send(Some(json)).await { return; }
                 }
                 status_changed = false;
             }
@@ -148,7 +269,12 @@ mod tests {
                 let receiver = events.subscribe();
                 async move {
                     upgrade.on_upgrade(move |socket| {
-                        stream(socket, tenant, receiver, Duration::from_secs(5))
+                        stream(
+                            Channel::Socket(socket),
+                            tenant,
+                            receiver,
+                            Duration::from_secs(5),
+                        )
                     })
                 }
             }),
@@ -216,5 +342,81 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+    #[tokio::test]
+    async fn webtransport_delivers_only_matching_task_events() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        use wtransport::{
+            ClientConfig, Endpoint, Identity, ServerConfig, endpoint::ConnectOptions,
+        };
+        let identity = Identity::self_signed(["127.0.0.1"]).unwrap();
+        let hash = identity.certificate_chain().as_slice()[0].hash();
+        let server = Endpoint::server(
+            ServerConfig::builder()
+                .with_bind_address("127.0.0.1:0".parse().unwrap())
+                .with_identity(identity)
+                .build(),
+        )
+        .unwrap();
+        let url = format!(
+            "https://{}/v1/canvas/activity",
+            server.local_addr().unwrap()
+        );
+        let client = Endpoint::client(
+            ClientConfig::builder()
+                .with_bind_default()
+                .with_server_certificate_hashes([hash])
+                .build(),
+        )
+        .unwrap();
+        let (events, receiver) = broadcast::channel(16);
+        let tenant = Uuid::new_v4();
+        let handle = tokio::spawn(async move {
+            let request = server.accept().await.await.unwrap();
+            assert_eq!(request.path(), "/v1/canvas/activity");
+            assert_eq!(request.headers()["authorization"], "Bearer fixture");
+            let channel = open_http3(request.accept().await.unwrap()).await.unwrap();
+            stream(channel, tenant, receiver, Duration::from_secs(5)).await;
+        });
+        let connection = client
+            .connect(
+                ConnectOptions::builder(url)
+                    .add_header("authorization", "Bearer fixture")
+                    .build(),
+            )
+            .await
+            .unwrap();
+        let mut lines = BufReader::new(connection.accept_uni().await.unwrap()).lines();
+        assert_eq!(lines.next_line().await.unwrap().unwrap(), "");
+        for owner in [Uuid::new_v4(), tenant, tenant] {
+            events
+                .send(TenantActivity {
+                    tenant: owner,
+                    activity: Activity::CanvasActivity {
+                        id: Uuid::new_v4(),
+                        edge_id: "tasks".into(),
+                        instance_id: Uuid::new_v4(),
+                        from: "tasks".into(),
+                        to: "database",
+                        operation: "storage.write",
+                        count: 1,
+                    },
+                })
+                .unwrap();
+        }
+        let line = timeout(Duration::from_secs(2), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(event["type"], "canvas_activity");
+        assert_eq!(event["from"], "tasks");
+        assert_eq!(event["count"], 2);
+        connection.close(0u32.into(), b"done");
+        timeout(Duration::from_secs(2), handle)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }
