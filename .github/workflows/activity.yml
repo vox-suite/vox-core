@@ -1,0 +1,60 @@
+name: Oracle WebTransport
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        type: choice
+        description: Activity listener operation
+        required: true
+        options: [status, enable]
+permissions: {}
+jobs:
+  activity:
+    if: github.ref == 'refs/heads/deploy/oracle'
+    environment: oracle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    concurrency:
+      group: vox-oracle
+      cancel-in-progress: false
+    steps:
+      - name: Configure and verify the Core activity listener
+        env:
+          VOX_SSH_TARGET: ${{ vars.VOX_SSH_TARGET }}
+          VOX_SSH_KEY: ${{ secrets.VOX_SSH_KEY }}
+          VOX_SSH_KNOWN_HOSTS: ${{ secrets.VOX_SSH_KNOWN_HOSTS }}
+          OPERATION: ${{ inputs.operation }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$OPERATION" == enable || "$OPERATION" == status ]]
+          [[ "$VOX_SSH_TARGET" =~ ^[a-z_][a-z0-9_-]*@[A-Za-z0-9][A-Za-z0-9.-]*$ ]]
+          mkdir -p ~/.ssh
+          printf '%s\n' "$VOX_SSH_KEY" > ~/.ssh/vox
+          printf '%s\n' "$VOX_SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -i ~/.ssh/vox "$VOX_SSH_TARGET" "bash -s -- $OPERATION" <<'REMOTE'
+          set -euo pipefail
+          umask 077
+          cd "$HOME/vox"
+          readlink current
+          sudo -n systemctl is-active caddy || true
+          sudo -n find /var/lib/caddy/.local/share/caddy/certificates -name 'api.callvox.in.crt' || true
+          if [[ "$1" == enable ]]; then
+            cert=$(sudo -n find /var/lib/caddy/.local/share/caddy/certificates -name 'api.callvox.in.crt' -print -quit)
+            test -n "$cert"
+            sudo -n openssl x509 -checkend 86400 -checkhost api.callvox.in -noout -in "$cert"
+            sudo -n install -d -m 700 -o 65532 -g 65532 "$HOME/vox/activity-tls"
+            sudo -n install -m 400 -o 65532 -g 65532 "$cert" "$HOME/vox/activity-tls/fullchain.pem"
+            sudo -n install -m 400 -o 65532 -g 65532 "${cert%.crt}.key" "$HOME/vox/activity-tls/privkey.pem"
+            touch webtransport.enabled
+            if [[ -f current/compose.webtransport.yaml ]]; then
+              export VOX_ACTIVITY_TLS_DIR="$HOME/vox/activity-tls"
+              cd current
+              docker compose --project-name vox --env-file stack.env --env-file images.env -f compose.yaml -f compose.webtransport.yaml up -d --no-deps --wait --wait-timeout 90 core
+              cd ..
+            fi
+          fi
+          docker ps --filter name=vox-core --format '{{.Status}} {{.Ports}}'
+          sudo -n ss -uln 'sport = :4433'
+          curl -fsS --max-time 10 http://127.0.0.1:8787/health/ready -o /dev/null
+          REMOTE
