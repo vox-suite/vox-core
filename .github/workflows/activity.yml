@@ -7,7 +7,8 @@ on:
         description: Activity listener operation
         required: true
         options: [status, enable]
-permissions: {}
+permissions:
+  contents: read
 jobs:
   activity:
     if: github.ref == 'refs/heads/deploy/oracle'
@@ -18,6 +19,10 @@ jobs:
       group: vox-oracle
       cancel-in-progress: false
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: deploy
       - name: Configure and verify the Core activity listener
         env:
           VOX_SSH_TARGET: ${{ vars.VOX_SSH_TARGET }}
@@ -32,7 +37,13 @@ jobs:
           mkdir -p ~/.ssh
           printf '%s\n' "$VOX_SSH_KEY" > ~/.ssh/vox
           printf '%s\n' "$VOX_SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
-          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -i ~/.ssh/vox "$VOX_SSH_TARGET" "bash -s -- $OPERATION" <<'REMOTE'
+          args=(-o BatchMode=yes -o StrictHostKeyChecking=yes -i ~/.ssh/vox)
+          if [[ "$OPERATION" == enable ]]; then
+            scp "${args[@]}" deploy/compose.webtransport.yaml "$VOX_SSH_TARGET:vox/activity-overlay.yaml"
+          fi
+          # shellcheck disable=SC2029
+          ssh "${args[@]}" "$VOX_SSH_TARGET" "bash -s -- $OPERATION" <<'REMOTE'
+
           set -euo pipefail
           umask 077
           cd "$HOME/vox"
@@ -47,14 +58,26 @@ jobs:
             sudo -n install -m 400 -o 65532 -g 65532 "$cert" "$HOME/vox/activity-tls/fullchain.pem"
             sudo -n install -m 400 -o 65532 -g 65532 "${cert%.crt}.key" "$HOME/vox/activity-tls/privkey.pem"
             touch webtransport.enabled
+            # The first WebTransport release omitted the overlay from its artifact.
+            if [[ $(basename "$(readlink current)") == f58142a*-* && ! -e current/compose.webtransport.yaml ]]; then
+              install -m 600 activity-overlay.yaml current/compose.webtransport.yaml
+            fi
             if [[ -f current/compose.webtransport.yaml ]]; then
               export VOX_ACTIVITY_TLS_DIR="$HOME/vox/activity-tls"
               cd current
-              docker compose --project-name vox --env-file stack.env --env-file images.env -f compose.yaml -f compose.webtransport.yaml up -d --no-deps --wait --wait-timeout 90 core
+              base=(docker compose --project-name vox --env-file stack.env --env-file images.env -f compose.yaml)
+              if ! "${base[@]}" -f compose.webtransport.yaml up -d --no-deps --wait --wait-timeout 90 core; then
+                rm -f "$HOME/vox/webtransport.enabled"
+                "${base[@]}" up -d --no-deps --wait --wait-timeout 90 core
+                exit 1
+              fi
               cd ..
             fi
           fi
           docker ps --filter name=vox-core --format '{{.Status}} {{.Ports}}'
+          if [[ "$1" == enable ]]; then
+            docker ps --filter name=vox-core --format '{{.Ports}}' | grep -q '4433/udp'
+          fi
           sudo -n ss -uln 'sport = :4433'
           curl -fsS --max-time 10 http://127.0.0.1:8787/health/ready -o /dev/null
           REMOTE

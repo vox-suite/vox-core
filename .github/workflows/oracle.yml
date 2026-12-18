@@ -59,6 +59,7 @@ jobs:
             release/images.tar.gz
             release/images.env
             release/compose.yaml
+            release/compose.webtransport.yaml
             release/gcloud-env.py
             release/migrate.sh
             release/migrations/*.sql
