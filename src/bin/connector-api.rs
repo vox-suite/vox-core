@@ -719,6 +719,8 @@ async fn ask_meeting(
 #[derive(Deserialize)]
 struct MeetingAnalysisOptions {
     #[serde(default)]
+    speaker_hints: bool,
+    #[serde(default)]
     include_title: bool,
     #[serde(default)]
     include_debrief: bool,
@@ -726,18 +728,38 @@ struct MeetingAnalysisOptions {
     detailed: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum RecapInput {
+    Original(vox_shared::meetings::AnalysisRequest),
+    Named {
+        request: vox_shared::meetings::AnalysisRequest,
+        display_names: std::collections::HashMap<String, String>,
+    },
+}
+
 async fn analyze_meeting(
     State(state): State<AppState>,
     Tenant(_): Tenant,
     Query(options): Query<MeetingAnalysisOptions>,
-    Json(input): Json<vox_shared::meetings::AnalysisRequest>,
+    Json(body): Json<RecapInput>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let agent = state.agent.as_ref().ok_or(ApiError(
         StatusCode::SERVICE_UNAVAILABLE,
         "agent_unavailable",
     ))?;
+    let (input, names) = match body {
+        RecapInput::Original(input) => (input, Default::default()),
+        RecapInput::Named {
+            request,
+            display_names,
+        } => (request, display_names),
+    };
     let (analysis, title, debrief) = if options.detailed {
-        let (analysis, title, debrief) = agent.detailed_recap(&input).await.map_err(agent_error)?;
+        let (analysis, title, debrief) = agent
+            .detailed_recap(&input, options.speaker_hints, &names)
+            .await
+            .map_err(agent_error)?;
         (analysis, title, Some(debrief))
     } else if options.include_debrief {
         let (analysis, title, debrief) = agent

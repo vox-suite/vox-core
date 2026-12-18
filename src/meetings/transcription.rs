@@ -7,6 +7,7 @@ use serde_json::json;
 use std::time::Duration;
 
 pub mod gemini;
+mod timed;
 mod translation;
 use translation::Translator;
 use uuid::Uuid;

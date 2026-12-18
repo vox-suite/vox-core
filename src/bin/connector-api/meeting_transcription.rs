@@ -131,5 +131,8 @@ pub(super) async fn chunk(
         StatusCode::SERVICE_UNAVAILABLE,
         "transcription_unavailable",
     ))?;
-    Ok(Json(json!({"segments":provider.chunk(body).await?})))
+    let timed = headers.get("x-vox-word-times").is_some_and(|v| v == "1");
+    Ok(Json(
+        json!({"segments":provider.recognize(body,timed).await?, "max_clip_seconds":if timed{300}else{30}}),
+    ))
 }
