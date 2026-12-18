@@ -96,11 +96,7 @@ pub(crate) fn project_activity(record: Record) -> Result<ActivityChange> {
         serde_json::from_str(parse("listing")?).map_err(|_| StorageError::Backend)?;
     let snapshot: Value =
         serde_json::from_str(parse("snapshot")?).map_err(|_| StorageError::Backend)?;
-    let recorded_frames = ["mic_frames", "system_frames"]
-        .iter()
-        .filter_map(|key| snapshot[*key].as_u64())
-        .max()
-        .unwrap_or(0);
+    let recorded_frames = recorded_frames(&snapshot);
     let mut data = vox_connections::Data::from_iter([
         ("title".into(), json!(listing.title)),
         ("occurred_at".into(), json!(parse("created")?)),
@@ -204,6 +200,14 @@ impl Capture {
     }
 }
 
+fn recorded_frames(snapshot: &Value) -> u64 {
+    ["mic_frames", "system_frames"]
+        .iter()
+        .filter_map(|key| snapshot[*key].as_u64())
+        .max()
+        .unwrap_or(0)
+}
+
 #[derive(Deserialize, Serialize)]
 struct Listing {
     id: Uuid,
@@ -213,6 +217,8 @@ struct Listing {
     created_ms: i64,
     updated_ms: i64,
     has_transcript: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    duration_ms: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -459,7 +465,10 @@ impl Meetings<'_> {
         let invalid = || StorageError::Invalid("invalid completed meeting snapshot".into());
         let mut listing: Listing = serde_json::from_value({
             let mut value = capture.meeting.clone();
+            let frames = recorded_frames(&value);
             let object = value.as_object_mut().ok_or_else(invalid)?;
+            // Match Desktop's 16 kHz timeline, independent of transcript and rename times.
+            object.insert("duration_ms".into(), frames.div_ceil(16).into());
             object.insert(
                 "has_transcript".into(),
                 (!capture.transcript.is_empty()).into(),
@@ -893,6 +902,7 @@ mod tests {
             if expected == 1 {
                 assert_eq!(page[0]["id"], id.to_string());
                 assert_eq!(page[0]["has_recap"], true);
+                assert_eq!(page[0]["duration_ms"], 30_000);
             }
         }
         assert!(
@@ -1056,6 +1066,30 @@ mod tests {
         );
         let meetings = service.meetings();
         let scope = meetings.scope(owner).await.unwrap();
+        // Simulate a pre-duration listing. The page should recover its length
+        // from the existing snapshot without returning private meeting data.
+        let (record_id, _) = snapshot(&scope, id).await.unwrap().unwrap();
+        let record = scope.get(RESOURCE, record_id).await.unwrap().unwrap();
+        let mut data = record.data;
+        let mut listing: Value = serde_json::from_str(data["listing"].as_str().unwrap()).unwrap();
+        listing.as_object_mut().unwrap().remove("duration_ms");
+        data.insert("listing".into(), json!(listing.to_string()));
+        scope
+            .update(
+                RESOURCE,
+                record_id,
+                Update {
+                    operation_id: Uuid::new_v4(),
+                    expected_revision: record.receipt.revision,
+                    schema_version: VERSION,
+                    data,
+                },
+            )
+            .await
+            .unwrap();
+        let legacy = meetings.list(owner, 0, 20).await.unwrap();
+        assert_eq!(legacy[0]["duration_ms"], 30_000);
+        assert!(legacy[0].get("tracks").is_none());
         reader.clone().get(id).await.unwrap();
         meetings.0.revoke(owner, scope.instance_id()).await.unwrap();
         assert!(matches!(reader.get(id).await, Err(StorageError::Denied)));
