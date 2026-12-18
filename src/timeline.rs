@@ -603,6 +603,44 @@ impl Timeline<'_> {
         Ok(())
     }
 
+    pub(crate) async fn daily_finance_ids(
+        &self,
+        tenant: Uuid,
+        links: &[Uuid],
+        now: DateTime<Utc>,
+        zone: &str,
+    ) -> Result<Value> {
+        let Some(scope) = self
+            .0
+            .active_module_scope(&self.0.admin, tenant, MODULE)
+            .await?
+        else {
+            return Ok(json!([]));
+        };
+        let (tx, table) = scope.read_resource(RESOURCE).await?;
+        let row = tx
+            .query_one(stmt(
+                format!(
+                    "SELECT coalesce(jsonb_agg(f_source_record), '[]'::jsonb) AS ids FROM {table}
+          WHERE tenant_id=$1 AND instance_id=$2 AND deleted_at IS NULL AND f_source_module='finance'
+          AND f_source_withdrawn IS NOT TRUE AND $3::jsonb ? f_input_link::text
+          AND f_occurred_at BETWEEN date_trunc('day',$4::timestamptz,$5) AND $4"
+                ),
+                [
+                    tenant.into(),
+                    scope.instance_id().into(),
+                    json!(links).into(),
+                    now.into(),
+                    zone.into(),
+                ],
+            ))
+            .await
+            .map_err(backend)?
+            .ok_or(StorageError::Backend)?;
+        tx.commit().await.map_err(backend)?;
+        column(&row, "ids")
+    }
+
     pub(crate) async fn finance_reference(
         &self,
         tenant: Uuid,

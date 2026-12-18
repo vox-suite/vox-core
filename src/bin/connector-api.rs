@@ -1085,6 +1085,7 @@ async fn no_store(mut response: Response) -> Response {
 fn app(state: AppState) -> Router {
     Router::new()
         .route("/health/ready", get(ready))
+        .route("/v1/connector-accounts/home/widgets", post(home::widgets))
         .route(
             "/v1/connector-accounts/home",
             post(home::render).layer(Extension(home::Planner::new())),

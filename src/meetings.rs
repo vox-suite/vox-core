@@ -114,13 +114,31 @@ pub(crate) fn project_activity(record: Record) -> Result<ActivityChange> {
     }))
 }
 
-static FUNCTIONS: [RegisteredFunction; 6] = [
+pub struct RecordedTime;
+impl ModuleFunction for RecordedTime {
+    const MODULE: &'static str = MODULE;
+    const FUNCTION: ConnectorFunction = ConnectorFunction {
+        id: "recorded_time",
+        label: "Recorded time",
+        icon: "panels-top-left",
+        purpose: "Total recorded time for Home",
+        operation: FunctionOperation::Read,
+        resource: Some(RESOURCE),
+        input_schema: "home.day.v1",
+        output_schema: "meetings.seconds.v1",
+        event_export: None,
+        export_id: None,
+        model_access: ModelAccess::None,
+    };
+}
+static FUNCTIONS: [RegisteredFunction; 7] = [
     RegisteredFunction::new(&discovery::Search),
     RegisteredFunction::new(&ReadSummary),
     RegisteredFunction::new(&ReadTranscript),
     RegisteredFunction::new(&transcription::TranscribeTrack),
     RegisteredFunction::new(&transcription::TranslateTranscript),
     RegisteredFunction::new(&EmitMeeting),
+    RegisteredFunction::new(&RecordedTime),
 ];
 
 pub fn spec() -> ModuleSpec {
@@ -544,6 +562,35 @@ impl Meetings<'_> {
         Ok(())
     }
 
+    pub(crate) async fn recorded_time(
+        &self,
+        tenant: Uuid,
+        now: DateTime<Utc>,
+        zone: &str,
+    ) -> Result<i64> {
+        crate::modules::spec(MODULE)
+            .ok_or(StorageError::Denied)?
+            .function::<RecordedTime>()?;
+        let Some(scope) = self
+            .0
+            .active_module_scope(&self.0.admin, tenant, MODULE)
+            .await?
+        else {
+            return Ok(0);
+        };
+        let (tx, table) = scope.read_resource(RESOURCE).await?;
+        // Merge overlaps and clip each interval at local midnight and the current instant.
+        let row=tx.query_one(stmt(format!("WITH clips AS (
+          SELECT greatest(f_created,date_trunc('day',$3::timestamptz,$4)) AS start_at,
+          least($3,f_created + interval '1 millisecond' * coalesce((f_listing::jsonb->>'duration_ms')::bigint,
+            (SELECT greatest(mic_frames,system_frames,0)/16 FROM json_to_record(f_snapshot::json) AS tracks(mic_frames bigint,system_frames bigint)))) AS end_at
+          FROM {table} WHERE tenant_id=$1 AND instance_id=$2 AND deleted_at IS NULL AND f_created < $3
+        ), merged AS (SELECT unnest(range_agg(tstzrange(start_at,end_at,'[)'))) AS span FROM clips WHERE end_at>start_at)
+        SELECT coalesce(floor(sum(extract(epoch FROM upper(span)-lower(span)))),0)::bigint AS seconds FROM merged"),
+        [tenant.into(),scope.instance_id().into(),now.into(),zone.into()])).await.map_err(backend)?.ok_or(StorageError::Backend)?;
+        tx.commit().await.map_err(backend)?;
+        column(&row, "seconds")
+    }
     pub async fn list(&self, tenant: Uuid, offset: u32, limit: u32) -> Result<Value> {
         self.search(tenant, offset, limit, None).await
     }
@@ -778,6 +825,15 @@ mod tests {
         };
         service.meetings().save(owner, capture()).await.unwrap();
         service.meetings().save(owner, capture()).await.unwrap();
+        let now = DateTime::from_timestamp_millis(1700000060000).unwrap();
+        assert_eq!(
+            service
+                .meetings()
+                .recorded_time(owner, now, "UTC")
+                .await
+                .unwrap(),
+            30
+        );
         let links = service.module_links();
         links.deliver().await.unwrap();
         let active = links.timeline_inputs(owner).await.unwrap();

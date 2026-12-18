@@ -10,6 +10,19 @@ Spotify and PlayStation publish storage activity after Postgres commits a change
 
 The activity bus lives in one Core process. Before running connector workers separately or adding Core replicas, move delivery onto a shared stream sourced from the committed change log. Both transports share the same events and account checks.
 
+## Workspace refresh plan
+
+Use one authenticated stream per signed-in account for the canvas, Timeline, Meetings, Tasks and Home. Publish after the transaction that saves a change, including model-generated recaps, task suggestions and estimates. A model response alone is insufficient. Avoid streaming raw model output, amounts or meeting contents. Clients treat these messages as invalidations and read the committed state through their normal scoped APIs.
+
+| Surface | Trigger | Read |
+| --- | --- | --- |
+| Timeline | Timeline storage write or deletion, connector status or legacy timeline update | Invalidate cached days and rerun the active range or filtered query. Wait for the Timeline projection commit because source writes can arrive before projection. |
+| Meetings | Meetings storage changes or meeting_changed | Refresh the list and reconcile the open meeting. |
+| Tasks | Tasks storage changes | Refresh the active list, including suggested tasks. |
+| Home | Finance and Timeline changes for spending, Meetings changes for recorded time | POST /v1/connector-accounts/home/widgets with timezone and spending and meetings booleans. Refresh selected totals hourly and at local midnight while visible. Skip reads with both widgets disabled. |
+
+Use the same reconciliation rules on Android. Refresh after reconnect and on foreground entry because delivery has no replay. Coalesce bursts and repeat a read if a change arrives in flight. Keep widget preferences on each device. Before scaling to multiple processes, publish committed notifications from the shared change log and test replay and tenant isolation across replicas.
+
 ## Native client contract
 
 Desktop and future Android clients can subscribe with HTTP/3 WebTransport at `https://api.callvox.in:4433/v1/canvas/activity`. Use a verified TLS connection and the `Authorization: Bearer <Supabase access token>` CONNECT header. Never send credentials in a URL. Core authenticates the token before accepting the session and derives the account from it. No subscription message is needed.

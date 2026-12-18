@@ -65,10 +65,28 @@ impl ModuleFunction for TransactionDetails {
         model_access: ModelAccess::None,
     };
 }
-static FUNCTIONS: [RegisteredFunction; 3] = [
+pub struct Spending;
+impl ModuleFunction for Spending {
+    const MODULE: &'static str = MODULE;
+    const FUNCTION: ConnectorFunction = ConnectorFunction {
+        id: "daily_spending",
+        label: "Daily spending",
+        icon: "panels-top-left",
+        purpose: "Total visible posted debits for Home",
+        operation: FunctionOperation::Read,
+        resource: Some(RESOURCE),
+        input_schema: "home.day.v1",
+        output_schema: "finance.debit_total.v1",
+        event_export: None,
+        export_id: None,
+        model_access: ModelAccess::None,
+    };
+}
+static FUNCTIONS: [RegisteredFunction; 4] = [
     RegisteredFunction::new(&TransactionDetails),
     RegisteredFunction::new(&Emit),
     RegisteredFunction::new(&Reconcile),
+    RegisteredFunction::new(&Spending),
 ];
 pub fn spec() -> ModuleSpec {
     let fields = [
@@ -176,6 +194,55 @@ impl Finance<'_> {
     pub async fn instance(&self, tenant: Uuid) -> Result<Uuid> {
         Ok(self.scope(tenant).await?.instance_id())
     }
+    pub(crate) async fn daily_spending(
+        &self,
+        tenant: Uuid,
+        now: chrono::DateTime<chrono::Utc>,
+        zone: &str,
+    ) -> Result<Option<i64>> {
+        crate::modules::spec(MODULE)
+            .ok_or(StorageError::Denied)?
+            .function::<Spending>()?;
+        let Some(scope) = self
+            .0
+            .active_module_scope(&self.0.admin, tenant, MODULE)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let links = crate::module_links::ModuleLinks(self.0)
+            .finance_inputs(tenant, scope.instance_id())
+            .await?;
+        if links.is_empty() {
+            return Ok(None);
+        }
+        let ids = crate::timeline::Timeline::new(self.0)
+            .daily_finance_ids(tenant, &links, now, zone)
+            .await?;
+        let (tx, table) = scope.read_resource(RESOURCE).await?;
+        let row = tx
+            .query_one(stmt(
+                format!(
+                    "SELECT coalesce(sum(f_amount_minor::bigint),0)::bigint AS total FROM {table}
+          WHERE tenant_id=$1 AND instance_id=$2 AND deleted_at IS NULL AND f_currency='INR'
+          AND f_direction='debit' AND id IN (SELECT jsonb_array_elements_text($3::jsonb)::uuid)
+          AND f_occurred_at BETWEEN date_trunc('day',$4::timestamptz,$5) AND $4"
+                ),
+                [
+                    tenant.into(),
+                    scope.instance_id().into(),
+                    ids.into(),
+                    now.into(),
+                    zone.into(),
+                ],
+            ))
+            .await
+            .map_err(backend)?
+            .ok_or(StorageError::Backend)?;
+        tx.commit().await.map_err(backend)?;
+        Ok(Some(crate::column(&row, "total")?))
+    }
+
     // Resolve one visible event on demand. Keep financial details out of activity exports.
     pub async fn transaction_details(
         &self,
@@ -329,6 +396,45 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(filtered, page);
+        let now = "2026-12-15T20:00:00Z".parse().unwrap();
+        assert_eq!(
+            finance.daily_spending(tenant, now, "UTC").await.unwrap(),
+            Some(194832)
+        );
+        assert_eq!(
+            finance
+                .daily_spending(tenant, now, "Asia/Kolkata")
+                .await
+                .unwrap(),
+            Some(0)
+        );
+        let selected = || crate::home::Day {
+            timezone: "UTC".into(),
+            spending: true,
+            meetings: true,
+        };
+        let totals = crate::home::widgets(&service, tenant, now, selected())
+            .await
+            .unwrap();
+        assert_eq!(totals["spending_minor"], 194832);
+        assert_eq!(totals["meeting_seconds"], 0);
+        assert_eq!(totals["spending_error"], false);
+        let foreign = crate::home::widgets(&service, other, now, selected())
+            .await
+            .unwrap();
+        assert!(foreign["spending_minor"].is_null());
+        let hidden = crate::home::widgets(
+            &service,
+            tenant,
+            now,
+            crate::home::Day {
+                spending: false,
+                ..selected()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(hidden["spending_minor"].is_null());
         let event = serde_json::from_value(page["events"][0]["event"]["id"].clone()).unwrap();
         assert_eq!(
             finance.transaction_details(tenant, event).await.unwrap(),
@@ -360,6 +466,10 @@ mod tests {
         );
         assert!(links.timeline_inputs(other).await.unwrap().is_empty());
         links.delete(tenant, link.id).await.unwrap();
+        assert_eq!(
+            finance.daily_spending(tenant, now, "UTC").await.unwrap(),
+            None
+        );
         assert!(finance.transaction_details(tenant, event).await.is_err());
         assert!(links.timeline_inputs(tenant).await.unwrap().is_empty());
     }

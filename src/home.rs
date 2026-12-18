@@ -32,7 +32,27 @@ impl ModuleFunction for Brief {
         model_access: ModelAccess::None,
     };
 }
-static FUNCTIONS: [RegisteredFunction; 1] = [RegisteredFunction::new(&Brief)];
+pub struct Widgets;
+impl ModuleFunction for Widgets {
+    const MODULE: &'static str = MODULE;
+    const FUNCTION: ConnectorFunction = ConnectorFunction {
+        id: "home_widgets",
+        label: "Home widgets",
+        icon: "panels-top-left",
+        purpose: "Read selected daily totals without model access",
+        operation: FunctionOperation::Read,
+        resource: None,
+        input_schema: "home.day.v1",
+        output_schema: "home.widgets.v1",
+        event_export: None,
+        export_id: None,
+        model_access: ModelAccess::None,
+    };
+}
+static FUNCTIONS: [RegisteredFunction; 2] = [
+    RegisteredFunction::new(&Brief),
+    RegisteredFunction::new(&Widgets),
+];
 pub fn spec() -> ModuleSpec {
     let mut node = ModuleSpec::new(
         Manifest {
@@ -40,7 +60,7 @@ pub fn spec() -> ModuleSpec {
             resources: vec![],
         },
         "Home briefing",
-        "Selects personal highlights every three hours while Vox is active",
+        "Shows selected daily totals and personal highlights",
         ModuleKind::Core,
     );
     node.functions = &FUNCTIONS;
@@ -53,6 +73,8 @@ pub fn spec() -> ModuleSpec {
             "timeline",
             "Summarize visible activity and find upcoming events",
         ),
+        ("finance", "Read daily debit totals for Home"),
+        ("meetings", "Read daily recorded time for Home"),
         ("tasks", "Read outstanding deadlines and suggestions"),
         (
             "model",
@@ -216,4 +238,63 @@ pub async fn read(
             now,
         )),
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Day {
+    pub timezone: String,
+    pub spending: bool,
+    pub meetings: bool,
+}
+
+// Keep amounts outside the planner, activity messages and agent projections.
+pub async fn widgets(
+    service: &ConnectionService,
+    tenant: Uuid,
+    now: DateTime<Utc>,
+    day: Day,
+) -> Result<Value> {
+    modules::spec(MODULE)
+        .ok_or(StorageError::Denied)?
+        .function::<Widgets>()?;
+    let zone = &day.timezone;
+    if zone.is_empty()
+        || zone.len() > 64
+        || !zone
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/_-+".contains(&b))
+    {
+        return Err(StorageError::Invalid("invalid timezone".into()));
+    }
+    let allowed =
+        |target| Rule::service(MODULE, target).is_some_and(|rule| rule.allows(Operation::Invoke));
+    let spending = async {
+        if !day.spending {
+            return Ok(None);
+        }
+        if !allowed("finance") || !allowed("timeline") {
+            return Err(StorageError::Denied);
+        }
+        service.finance().daily_spending(tenant, now, zone).await
+    };
+    let meetings = async {
+        if !day.meetings {
+            return Ok(None);
+        }
+        if !allowed("meetings") {
+            return Err(StorageError::Denied);
+        }
+        service
+            .meetings()
+            .recorded_time(tenant, now, zone)
+            .await
+            .map(Some)
+    };
+    let (amount, seconds) = tokio::join!(spending, meetings);
+    Ok(
+        json!({"as_of":now,"spending_minor":amount.as_ref().ok().copied().flatten(),
+        "currency":"INR","meeting_seconds":seconds.as_ref().ok().copied().flatten(),
+        "spending_error":amount.is_err(),"meetings_error":seconds.is_err()}),
+    )
 }

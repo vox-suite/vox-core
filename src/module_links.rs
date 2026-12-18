@@ -273,6 +273,20 @@ impl ModuleLinks<'_> {
         Ok(())
     }
 
+    pub(crate) async fn finance_inputs(&self, tenant: Uuid, instance: Uuid) -> Result<Vec<Uuid>> {
+        Ok(self
+            .list(tenant)
+            .await?
+            .into_iter()
+            .filter(|link| {
+                link.request.target_module == crate::timeline::MODULE
+                    && link.request.source.module == crate::finance::MODULE
+                    && link.request.source.instance_id == instance
+            })
+            .map(|link| link.id)
+            .collect())
+    }
+
     pub async fn timeline_inputs(&self, tenant: Uuid) -> Result<Vec<Uuid>> {
         Ok(self
             .list(tenant)

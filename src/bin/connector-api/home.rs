@@ -282,6 +282,15 @@ impl Planner {
         state.plan.clone()
     }
 }
+pub(super) async fn widgets(
+    State(state): State<AppState>,
+    Tenant(tenant): Tenant,
+    Json(day): Json<home::Day>,
+) -> Result<([(&'static str, &'static str); 1], Json<Value>), ApiError> {
+    let data = home::widgets(&state.service, tenant, Utc::now(), day).await?;
+    Ok(([("cache-control", "private, no-store")], Json(data)))
+}
+
 pub(super) async fn render(
     State(state): State<AppState>,
     Extension(planner): Extension<Arc<Planner>>,
