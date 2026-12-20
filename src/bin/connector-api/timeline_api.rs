@@ -24,10 +24,27 @@ pub(super) fn routes() -> Router<AppState> {
             .route("/events/query", post(query))
             .route("/events/days", post(days))
             .route("/events/counts", post(counts))
+            .route("/events/amounts", post(amounts))
             .route("/events/{id}/transaction", get(transaction))
             .route("/events", post(create))
             .route("/events/{id}", patch(update).delete(delete)),
     )
+}
+
+async fn amounts(
+    State(state): State<AppState>,
+    Tenant(tenant): Tenant,
+    Json(ids): Json<Vec<Uuid>>,
+) -> Result<([(&'static str, &'static str); 1], Json<Value>), ApiError> {
+    let amounts = state
+        .service
+        .finance()
+        .transaction_amounts(tenant, &ids)
+        .await?;
+    Ok((
+        [("cache-control", "private, no-store")],
+        Json(serde_json::json!(amounts)),
+    ))
 }
 
 async fn transaction(

@@ -641,35 +641,39 @@ impl Timeline<'_> {
         column(&row, "ids")
     }
 
-    pub(crate) async fn finance_reference(
+    // Return only references. Finance verifies the live source link before
+    // returning any private fields to the authenticated caller.
+    pub(crate) async fn finance_references(
         &self,
         tenant: Uuid,
-        id: Uuid,
-    ) -> Result<(Uuid, Uuid, Uuid)> {
-        let event = self
-            .scope(tenant)
+        ids: &[Uuid],
+        instance: Uuid,
+    ) -> Result<Vec<(Uuid, Uuid, Uuid)>> {
+        let Some(scope) = self
+            .0
+            .active_module_scope(&self.0.admin, tenant, MODULE)
             .await?
-            .get(RESOURCE, id)
-            .await?
-            .ok_or(StorageError::NotFound)?;
-        if event.data.get("source_module").and_then(Value::as_str) != Some(crate::finance::MODULE)
-            || event.data.get("source_withdrawn") == Some(&Value::Bool(true))
-        {
-            return Err(StorageError::NotFound);
-        }
-        let reference = |field: &str| {
-            event
-                .data
-                .get(field)
-                .and_then(Value::as_str)
-                .and_then(|s| s.parse().ok())
-                .ok_or(StorageError::NotFound)
+        else {
+            return Ok(vec![]);
         };
-        Ok((
-            reference("source_instance")?,
-            reference("source_record")?,
-            reference("input_link")?,
-        ))
+        let (tx, table) = scope.read_resource(RESOURCE).await?;
+        let rows = tx.query_all(stmt(format!(
+            "SELECT id, f_source_record, f_input_link FROM {table}
+             WHERE tenant_id=$1 AND instance_id=$2 AND deleted_at IS NULL
+             AND f_source_module='finance' AND f_source_instance=$3
+             AND f_source_withdrawn IS NOT TRUE AND f_source_record IS NOT NULL AND f_input_link IS NOT NULL
+             AND id IN (SELECT jsonb_array_elements_text($4::jsonb)::uuid)"
+        ), [tenant.into(), scope.instance_id().into(), instance.into(), json!(ids).into()])).await.map_err(backend)?;
+        tx.commit().await.map_err(backend)?;
+        rows.iter()
+            .map(|row| {
+                Ok((
+                    column(row, "id")?,
+                    column(row, "f_source_record")?,
+                    column(row, "f_input_link")?,
+                ))
+            })
+            .collect()
     }
 
     pub async fn delete(&self, tenant: Uuid, id: Uuid, allowed_links: &[Uuid]) -> Result<()> {

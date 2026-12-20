@@ -65,6 +65,23 @@ impl ModuleFunction for TransactionDetails {
         model_access: ModelAccess::None,
     };
 }
+pub struct TransactionAmounts;
+impl ModuleFunction for TransactionAmounts {
+    const MODULE: &'static str = MODULE;
+    const FUNCTION: ConnectorFunction = ConnectorFunction {
+        id: "transaction_amounts",
+        label: "Transaction amounts",
+        icon: "banknote",
+        purpose: "Show amounts for visible Timeline events",
+        operation: FunctionOperation::Read,
+        resource: Some(RESOURCE),
+        input_schema: "finance.timeline_event_ids.v1",
+        output_schema: "finance.transaction_amounts.v1",
+        event_export: None,
+        export_id: None,
+        model_access: ModelAccess::None,
+    };
+}
 pub struct Spending;
 impl ModuleFunction for Spending {
     const MODULE: &'static str = MODULE;
@@ -82,11 +99,12 @@ impl ModuleFunction for Spending {
         model_access: ModelAccess::None,
     };
 }
-static FUNCTIONS: [RegisteredFunction; 4] = [
+static FUNCTIONS: [RegisteredFunction; 5] = [
     RegisteredFunction::new(&TransactionDetails),
     RegisteredFunction::new(&Emit),
     RegisteredFunction::new(&Reconcile),
     RegisteredFunction::new(&Spending),
+    RegisteredFunction::new(&TransactionAmounts),
 ];
 pub fn spec() -> ModuleSpec {
     let fields = [
@@ -252,31 +270,80 @@ impl Finance<'_> {
         crate::modules::spec(MODULE)
             .ok_or(StorageError::Denied)?
             .function::<TransactionDetails>()?;
-        let (instance, id, link) = crate::timeline::Timeline::new(self.0)
-            .finance_reference(tenant, event)
+        self.visible_transactions(tenant, &[event], true)
+            .await?
+            .remove(&event)
+            .ok_or(StorageError::NotFound)
+    }
+
+    pub async fn transaction_amounts(
+        &self,
+        tenant: Uuid,
+        events: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, serde_json::Value>> {
+        crate::modules::spec(MODULE)
+            .ok_or(StorageError::Denied)?
+            .function::<TransactionAmounts>()?;
+        if !(1..=50).contains(&events.len()) {
+            return Err(StorageError::Invalid("Expected 1 to 50 event IDs".into()));
+        }
+        self.visible_transactions(tenant, events, false).await
+    }
+
+    async fn visible_transactions(
+        &self,
+        tenant: Uuid,
+        events: &[Uuid],
+        details: bool,
+    ) -> Result<std::collections::HashMap<Uuid, serde_json::Value>> {
+        use std::collections::HashMap;
+        // A read must never provision Finance or serialize on its installation lock.
+        let Some(scope) = self
+            .0
+            .active_module_scope(&self.0.admin, tenant, MODULE)
+            .await?
+        else {
+            return Ok(HashMap::new());
+        };
+        let instance = scope.instance_id();
+        let refs = crate::timeline::Timeline::new(self.0)
+            .finance_references(tenant, events, instance)
             .await?;
-        let scope = self.scope(tenant).await?;
-        if scope.instance_id() != instance {
-            return Err(StorageError::NotFound);
+        if refs.is_empty() {
+            return Ok(HashMap::new());
         }
-        let row = scope
-            .get(RESOURCE, id)
-            .await?
-            .ok_or(StorageError::NotFound)?;
-        if !crate::module_links::ModuleLinks(self.0)
-            .timeline_inputs(tenant)
-            .await?
-            .contains(&link)
-        {
-            return Err(StorageError::NotFound);
+        let ids: Vec<_> = refs.iter().map(|(_, id, _)| *id).collect();
+        let (tx, table) = scope.read_resource(RESOURCE).await?;
+        let extra = if details {
+            ", 'merchant', f_merchant, 'source', f_source"
+        } else {
+            ""
+        };
+        let rows = tx
+            .query_all(stmt(
+                format!(
+            "SELECT id,jsonb_build_object('amount_minor',f_amount_minor,'currency',f_currency,
+            'direction',f_direction{extra}) AS payload FROM {table}
+            WHERE tenant_id=$1 AND instance_id=$2 AND deleted_at IS NULL
+            AND id IN (SELECT jsonb_array_elements_text($3::jsonb)::uuid)"
+        ),
+                [tenant.into(), instance.into(), json!(ids).into()],
+            ))
+            .await
+            .map_err(backend)?;
+        tx.commit().await.map_err(backend)?;
+        let mut values = HashMap::<Uuid, serde_json::Value>::new();
+        for row in rows {
+            values.insert(crate::column(&row, "id")?, crate::column(&row, "payload")?);
         }
-        Ok(json!({
-            "amount_minor": row.data["amount_minor"],
-            "currency": row.data["currency"],
-            "direction": row.data["direction"],
-            "merchant": row.data["merchant"],
-            "source": row.data["source"],
-        }))
+        let links = crate::module_links::ModuleLinks(self.0)
+            .finance_inputs(tenant, instance)
+            .await?;
+        Ok(refs
+            .into_iter()
+            .filter(|(_, _, link)| links.contains(link))
+            .filter_map(|(event, id, _)| Some((event, values.get(&id)?.clone())))
+            .collect())
     }
 
     pub(crate) async fn ingest(&self, tenant: Uuid, rows: Vec<Posting>) -> Result<usize> {
@@ -442,6 +509,30 @@ mod tests {
                 "amount_minor":"194832","currency":"INR","direction":"debit","merchant":"Private merchant","source":"fold"
             })
         );
+        assert!(matches!(
+            finance.transaction_amounts(tenant, &[]).await,
+            Err(StorageError::Invalid(_))
+        ));
+        assert!(matches!(
+            finance.transaction_amounts(tenant, &[event; 51]).await,
+            Err(StorageError::Invalid(_))
+        ));
+        let amounts = finance
+            .transaction_amounts(tenant, &[event, event, Uuid::new_v4()])
+            .await
+            .unwrap();
+        assert_eq!(amounts.len(), 1);
+        assert_eq!(
+            amounts[&event],
+            json!({"amount_minor":"194832","currency":"INR","direction":"debit"})
+        );
+        assert!(
+            finance
+                .transaction_amounts(other, &[event])
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert!(finance.transaction_details(other, event).await.is_err());
         assert!(!page.to_string().contains("Private merchant"));
         assert!(!page.to_string().contains("194832"));
@@ -469,6 +560,13 @@ mod tests {
         assert_eq!(
             finance.daily_spending(tenant, now, "UTC").await.unwrap(),
             None
+        );
+        assert!(
+            finance
+                .transaction_amounts(tenant, &[event])
+                .await
+                .unwrap()
+                .is_empty()
         );
         assert!(finance.transaction_details(tenant, event).await.is_err());
         assert!(links.timeline_inputs(tenant).await.unwrap().is_empty());
