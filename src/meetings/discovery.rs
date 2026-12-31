@@ -57,6 +57,7 @@ fn passages(text: &str, tracks: &Value) -> Vec<Passage> {
         };
         for seg in track["segments"].as_array().into_iter().flatten() {
             if let Some(words) = seg["text"].as_str() {
+                let label = seg["speaker"].as_str().unwrap_or(label);
                 turns.push((
                     seg["start_ms"]
                         .as_i64()
@@ -471,6 +472,14 @@ impl Search {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn passage_uses_corrected_speaker_but_preserves_quote_and_time() {
+        let tracks = json!([{"source":"mic","segments":[{"start_ms":500,"speaker":"Priya","text":"hello"}]}]);
+        let chunks = passages("", &tracks);
+        assert_eq!(chunks[0].body, "Priya: hello");
+        assert_eq!(chunks[0].start_ms, Some(500));
+    }
+
     #[test]
     fn interleaves_sources_without_losing_hinglish_or_unicode_boundaries() {
         let long = "हिंदी ".repeat(180);

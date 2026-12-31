@@ -628,22 +628,37 @@ async fn get_meeting(
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MeetingTitle {
-    title: String,
+#[serde(untagged, deny_unknown_fields)]
+enum MeetingEdit {
+    Title {
+        title: String,
+    },
+    Speaker {
+        speaker: vox_core::meetings::SpeakerRename,
+    },
+}
+
+#[test]
+fn meeting_edit_accepts_one_operation_only() {
+    let edit = json!({"name":"Priya","previous":"Speaker 1","source":"mic","revision":4});
+    assert!(serde_json::from_value::<MeetingEdit>(json!({"title":"Weekly"})).is_ok());
+    assert!(serde_json::from_value::<MeetingEdit>(json!({"speaker":edit})).is_ok());
+    assert!(
+        serde_json::from_value::<MeetingEdit>(json!({"title":"Weekly","speaker":edit})).is_err()
+    );
 }
 
 async fn rename_meeting(
     State(state): State<AppState>,
     Tenant(tenant): Tenant,
     Path(id): Path<Uuid>,
-    Json(input): Json<MeetingTitle>,
+    Json(input): Json<MeetingEdit>,
 ) -> Result<StatusCode, ApiError> {
-    state
-        .service
-        .meetings()
-        .rename(tenant, id, &input.title)
-        .await?;
+    let meetings = state.service.meetings();
+    match input {
+        MeetingEdit::Title { title } => meetings.rename(tenant, id, &title).await?,
+        MeetingEdit::Speaker { speaker } => meetings.rename_speaker(tenant, id, speaker).await?,
+    }
     state.service.schedule_meeting_index(tenant);
     Ok(StatusCode::NO_CONTENT)
 }

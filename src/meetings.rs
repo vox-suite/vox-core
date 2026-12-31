@@ -1,12 +1,14 @@
 //! Meetings data lives in the single Database module. Capture runs on Desktop.
 pub(crate) mod debrief;
 pub(crate) mod discovery;
+mod speakers;
 pub mod transcription;
 use chrono::{DateTime, Utc};
 use sea_orm::{ConnectionTrait, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+pub use speakers::SpeakerRename;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
@@ -512,9 +514,12 @@ impl Meetings<'_> {
             .to_rfc3339();
         let scope = self.scope(tenant).await?;
         let lock = self.lock_meeting(tenant, listing.id).await?;
+        let previous = snapshot(&scope, listing.id).await?.map(|(_, body)| body);
+        let capture_revision = listing.revision;
+        speakers::restore(&mut capture, previous.as_ref(), &mut listing)?;
         let snapshot_obj = capture.meeting.as_object_mut().ok_or_else(invalid)?;
         snapshot_obj.remove("display_title");
-        if let Some((_, previous)) = snapshot(&scope, listing.id).await?
+        if let Some(previous) = previous
             && let Some(title) = previous["display_title"].as_str()
         {
             listing.title = title.into();
@@ -542,7 +547,7 @@ impl Meetings<'_> {
                 Upsert {
                     schema_version: VERSION,
                     provider_key: listing.id.to_string(),
-                    order: SourceOrder::Revision(listing.revision),
+                    order: SourceOrder::Revision(capture_revision),
                     data,
                 },
             )
@@ -626,6 +631,37 @@ impl Meetings<'_> {
                 "meeting title must be 1 to 200 characters".into(),
             ));
         }
+        self.edit_record(tenant, id, |listing, snapshot, _| {
+            if listing.title == title {
+                return Ok(false);
+            }
+            listing.title = title.into();
+            snapshot["display_title"] = json!(title);
+            Ok(true)
+        })
+        .await
+    }
+
+    pub async fn rename_speaker(&self, tenant: Uuid, id: Uuid, edit: SpeakerRename) -> Result<()> {
+        self.edit_record(tenant, id, |listing, snapshot, data| {
+            let current = data
+                .get("transcript")
+                .and_then(Value::as_str)
+                .ok_or(StorageError::Backend)?;
+            let body = speakers::rename(snapshot, current, &edit)?;
+            data.insert("transcript".into(), json!(body));
+            listing.revision = snapshot["revision"].as_i64().ok_or(StorageError::Backend)?;
+            Ok(true)
+        })
+        .await
+    }
+
+    async fn edit_record(
+        &self,
+        tenant: Uuid,
+        id: Uuid,
+        edit: impl FnOnce(&mut Listing, &mut Value, &mut vox_connections::Data) -> Result<bool>,
+    ) -> Result<()> {
         let scope = self.scope(tenant).await?;
         let lock = self.lock_meeting(tenant, id).await?;
         let (record_id, mut snapshot) =
@@ -641,18 +677,17 @@ impl Meetings<'_> {
             .ok_or(StorageError::Backend)?;
         let mut listing: Listing =
             serde_json::from_str(source).map_err(|_| StorageError::Backend)?;
-        let changed = listing.title != title;
+        let changed = edit(&mut listing, &mut snapshot, &mut record.data)?;
         if changed {
-            listing.title = title.into();
-            snapshot["display_title"] = json!(title);
+            let body = serde_json::to_string(&snapshot).map_err(|_| StorageError::Backend)?;
+            if body.len() > 18_000_000 {
+                return Err(StorageError::Invalid("Meeting is too large".into()));
+            }
             record.data.insert(
                 "listing".into(),
                 json!(serde_json::to_string(&listing).map_err(|_| StorageError::Backend)?),
             );
-            record.data.insert(
-                "snapshot".into(),
-                json!(serde_json::to_string(&snapshot).map_err(|_| StorageError::Backend)?),
-            );
+            record.data.insert("snapshot".into(), json!(body));
             scope
                 .update(
                     RESOURCE,
@@ -818,10 +853,10 @@ mod tests {
                 "id": id, "title":"Fixture call", "state":"captured", "revision":3,
                 "created_ms":1700000000000_i64, "updated_ms":1700000000100_i64,
                 "mic_frames":480000, "system_frames":160000,
-                "tracks":[{"source":"mic","segments":[{"text":"Private transcript"}]}],
+                "tracks":[{"source":"mic","segments":[{"id":"m1","start_ms":0,"speaker":"Speaker 1","text":"Private transcript"}]}],
             }),
             summary: "Approved summary".into(),
-            transcript: "Private transcript".into(),
+            transcript: "[Speaker 1 0 ms] Private transcript\n".into(),
         };
         service.meetings().save(owner, capture()).await.unwrap();
         service.meetings().save(owner, capture()).await.unwrap();
@@ -897,6 +932,36 @@ mod tests {
             "Launch readiness"
         );
         // Retried and newer captures must retain the title and remain searchable.
+        service.meetings().save(owner, capture()).await.unwrap();
+        let change = || SpeakerRename {
+            source: "mic".into(),
+            previous: "Speaker 1".into(),
+            name: "Priya".into(),
+            revision: 3,
+        };
+        assert!(
+            service
+                .meetings()
+                .rename_speaker(stranger, id, change())
+                .await
+                .is_err()
+        );
+        service
+            .meetings()
+            .rename_speaker(owner, id, change())
+            .await
+            .unwrap();
+        assert!(
+            service
+                .meetings()
+                .rename_speaker(owner, id, change())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            reader.get(id).await.unwrap()["tracks"][0]["segments"][0]["speaker"],
+            "Priya"
+        );
         service.meetings().save(owner, capture()).await.unwrap();
         let mut newer = capture();
         newer.meeting["revision"] = json!(4);
@@ -1103,7 +1168,15 @@ mod tests {
             .await
             .unwrap();
         assert!(hits.iter().all(|h| h.reference.projection == "transcript"));
-        assert!(hits[0].text.contains("Private"));
+        assert!(hits[0].text.contains("Priya: Private transcript"));
+        assert!(
+            service
+                .meeting_excerpt(owner, Some(id), MeetingView::Transcript)
+                .await
+                .unwrap()
+                .text
+                .contains("[Priya 0 ms]")
+        );
         service
             .set_meeting_access(
                 owner,
