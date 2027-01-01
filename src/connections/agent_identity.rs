@@ -29,6 +29,7 @@ pub enum Voice {
     AaiCarrie,
     AaiBuford,
     AaiTitus,
+    AaiGregorio,
 }
 
 impl Default for AgentIdentity {
@@ -149,5 +150,22 @@ impl ConnectionService {
             .await
             .map_err(crate::backend)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn gregorio_round_trips_through_saved_voice_identity() {
+        let data =
+            serde_json::json!({"name":"Vox","persona":"calm_colleague","voice":"aai-gregorio"});
+        let identity: AgentIdentity = serde_json::from_value(data.clone()).unwrap();
+        assert!(identity.valid());
+        assert_eq!(serde_json::to_value(identity).unwrap(), data);
+        assert_eq!(
+            serde_json::to_value(AgentIdentity::default()).unwrap()["voice"],
+            "aai-kyla"
+        );
     }
 }
