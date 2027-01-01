@@ -24,17 +24,17 @@ jobs:
     runs-on: ${{ (inputs.platform == 'linux/amd64' || github.ref == 'refs/heads/deploy/oracle') && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           path: core
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           repository: vox-suite/vox-bridge
-          ref: 3f6fe4c918f119f8b5b376cfa086605662d13f68
+          ref: 4697b750e5f55db99c21dde0f27a924efbff6dbd
           path: bridge
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           repository: vox-suite/vox-shared
           ref: 7e8528283510b6668dc4a844ae782818e804d04c
@@ -52,7 +52,7 @@ jobs:
       - name: Verify Core, Connections, and Bridge against Supabase Postgres
         run: bash core/deploy/verify.sh release
       - name: Upload verified release
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: vox-oracle-release
           path: |
@@ -83,7 +83,7 @@ jobs:
       cancel-in-progress: false
     timeout-minutes: 15
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: vox-oracle-release
           path: release
