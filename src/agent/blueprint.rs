@@ -17,6 +17,8 @@ pub struct Context {
     scene_v1: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     board: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    user_ink: Vec<[i16; 4]>,
     #[serde(default)]
     tutor: bool,
     #[serde(default)]
@@ -386,6 +388,7 @@ impl Agent {
                 .recent
                 .iter()
                 .any(|(from, text)| !matches!(from.as_str(), "user" | "vox") || text.len() > 1024)
+            || !board::valid_bounds(context.board.as_deref(), &context.user_ink)
             || context.board.as_ref().is_some_and(|parts| {
                 !context.scene_v1 || context.selected.is_none() || !board::valid_names(parts)
             })
