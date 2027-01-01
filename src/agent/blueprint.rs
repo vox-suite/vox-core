@@ -1,5 +1,6 @@
 //! Presentation-only turns. Never register connector tools for drawing edits.
 mod board;
+mod handwriting;
 mod scene;
 use super::{Agent, AgentError, MAX_MESSAGE_BYTES};
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,8 @@ pub struct Context {
     board: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     user_ink: Vec<[i16; 4]>,
+    #[serde(default, skip_serializing)]
+    handwriting: Option<String>,
     #[serde(default)]
     tutor: bool,
     #[serde(default)]
@@ -408,6 +411,9 @@ impl Agent {
                 .is_some_and(|id| !graph.ids.contains(id))
         {
             return Err(AgentError::InvalidMessage);
+        }
+        if let Some(image) = &context.handwriting {
+            return handwriting::check(self, &context, image).await;
         }
         if context.tutor {
             let count = if context.scheduled {

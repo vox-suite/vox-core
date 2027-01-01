@@ -286,11 +286,27 @@ impl Agent {
         max_tokens: u16,
         json_output: bool,
     ) -> Result<String, AgentError> {
+        self.complete_content(
+            instructions,
+            Value::String(input.to_string()),
+            max_tokens,
+            json_output,
+        )
+        .await
+    }
+
+    async fn complete_content(
+        &self,
+        instructions: &str,
+        content: Value,
+        max_tokens: u16,
+        json_output: bool,
+    ) -> Result<String, AgentError> {
         authorize_dispatch(&Rule::agent_dispatch())?;
         let _permit = self.turns.try_acquire().map_err(|_| AgentError::Busy)?;
         let messages = [
             json!({"role":"system","content":instructions}),
-            json!({"role":"user","content":input.to_string()}),
+            json!({"role":"user","content":content}),
         ];
         let result = self
             .complete(&messages, &[], max_tokens, json_output)
