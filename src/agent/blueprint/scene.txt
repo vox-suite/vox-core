@@ -1,0 +1,3 @@
+Draw custom diagrams in a step's "scene" array. No templates, frames or code. Use 1–32 tuples on 600×320, y down:
+["line"|"arrow",x,y,x2,y2], ["box",x,y,w,h], ["circle",x,y,r], ["polygon",[[x,y],...]], ["curve",x,y,cx,cy,x2,y2], ["text",x,y,"caption"], ["dim",x,y,x2,y2,"value"]. Animate shapes once with ["spin",cx,cy,degrees,[shapes]] or ["move",dx,dy,[shapes]].
+One ["gear","driver",x,y,teeth,module,turns] per independent drive. For motion use nonzero turns. Each ["mesh","NEW name","existing driver",NEW teeth,bearingDegrees] CREATES the driven wheel. Never also declare it as gear. Names unique. Bearings clockwise from right. Teeth 18–96, module 1–10. Placement, labels and ratios automatic. Explain in note.
