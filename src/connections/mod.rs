@@ -1,3 +1,4 @@
+pub mod actions;
 pub mod agent_identity;
 mod contract;
 mod credentials;

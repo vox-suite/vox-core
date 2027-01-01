@@ -52,6 +52,137 @@ async fn kram_http() {
     );
     tokio::spawn(async move { axum::serve(listener, app(state)).await.unwrap() });
     let client = reqwest::Client::new();
+    let actions = format!("{url}/actions");
+    let ticket = client
+        .post(format!("{url}/ticket"))
+        .bearer_auth("fixture")
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    let widget = ticket["ticket"].as_str().unwrap();
+    let list = || client.get(&actions).header("x-vox-widget", widget).send();
+    assert_eq!(
+        list()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap(),
+        json!({"actions":[]})
+    );
+    let id = Uuid::new_v4();
+    let action =
+        json!({"add":{"id":id,"name":"Pages","mode":"count","icon":"book","why":"Quiet time"}});
+    assert_eq!(
+        client
+            .post(&actions)
+            .header("x-vox-widget", widget)
+            .json(&action)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let add = || {
+        client
+            .post(&actions)
+            .bearer_auth("fixture")
+            .json(&action)
+            .send()
+    };
+    let (one, two) = tokio::join!(add(), add());
+    for r in [one, two] {
+        assert_eq!(r.unwrap().status(), StatusCode::OK);
+    }
+    let mut entry = json!({"action_id":id,"operation_id":Uuid::new_v4(),"value":15,"occurred_at":"2025-03-02T23:56:00Z","time_zone":"Asia/Kolkata","source":"mac_widget"});
+    let finish = format!("{url}/finish");
+    for _ in 0..2 {
+        assert_eq!(
+            client
+                .post(&finish)
+                .header("x-vox-widget", widget)
+                .json(&entry)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+    }
+    entry["source"] = json!("android_widget");
+    entry["occurred_at"] = json!("2025-03-01T23:56:00Z");
+    entry["operation_id"] = json!(Uuid::new_v4());
+    assert_eq!(
+        client
+            .post(&finish)
+            .bearer_auth("fixture")
+            .json(&entry)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let view = list()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(view["actions"].as_array().unwrap().len(), 1);
+    assert_eq!(view["actions"][0]["last_at"], "2025-03-02T23:56:00Z");
+    assert!(view["actions"][0].get("value").is_none());
+    assert!(view["actions"][0].get("why").is_none());
+    assert_eq!(
+        client
+            .post(&finish)
+            .header("x-vox-widget", widget)
+            .json(&entry)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let choice = Uuid::new_v4();
+    let change = |body: serde_json::Value| {
+        client
+            .post(&actions)
+            .bearer_auth("fixture")
+            .json(&body)
+            .send()
+    };
+    let duplicate =
+        json!({"add":{"id":choice,"name":"Book","mode":"pick","icon":"book","options":["A","A"]}});
+    assert_eq!(
+        change(duplicate).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    let options =
+        json!({"add":{"id":choice,"name":"Book","mode":"pick","icon":"book","options":["A","B"]}});
+    assert_eq!(change(options).await.unwrap().status(), StatusCode::OK);
+    entry["action_id"] = json!(choice);
+    entry["operation_id"] = json!(Uuid::new_v4());
+    entry["value"] = json!(2);
+    let post = |v: &serde_json::Value| client.post(&finish).bearer_auth("fixture").json(v).send();
+    assert_eq!(
+        post(&entry).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    entry["value"] = json!(1);
+    assert_eq!(post(&entry).await.unwrap().status(), StatusCode::OK);
+    let remaining = change(json!({"hide":choice}))
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(remaining["actions"].as_array().unwrap().len(), 1);
+    assert_eq!(remaining["actions"][0]["why"], "Quiet time");
     let mut body = json!({"operation_id":Uuid::new_v4(),"occurred_at":"2027-01-01T23:56:00.000Z","time_zone":"Asia/Kolkata","source":"android_widget","kind":"pushups","amount":10,"unit":"rep"});
     assert_eq!(
         client.post(&url).json(&body).send().await.unwrap().status(),

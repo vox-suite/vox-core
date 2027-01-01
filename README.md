@@ -193,4 +193,4 @@ Core estimates remaining hands-on time for new suggested and confirmed tasks aft
 
 The task response exposes `remaining_minutes` and `effort_sources`. A nonempty source list marks a Vox estimate. Posting `{"remaining_minutes":45}` pins a manual estimate, and `{"remaining_minutes":null}` returns to automatic mode. Editing a checklist or description invalidates automatic estimates. Manual estimates survive replanning. Updates use revision checks to preserve changes made while the model was running.
 
-See [Kram storage and deployment](docs/kram.md) for the private capture node and public key configuration.
+See [Actions storage and deployment](docs/kram.md) for the private capture node and public key configuration.

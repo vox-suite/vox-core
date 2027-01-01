@@ -548,6 +548,70 @@ async fn review_actions(
     state.service.schedule_meeting_tasks(t, id);
     Ok(StatusCode::NO_CONTENT)
 }
+struct ActionOwner(Uuid, bool);
+impl FromRequestParts<AppState> for ActionOwner {
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        if let Some(token) = parts.headers.get("x-vox-widget") {
+            return Ok(Self(
+                state
+                    .service
+                    .widget_owner(token.to_str().unwrap_or_default())?,
+                true,
+            ));
+        }
+        Ok(Self(
+            Tenant::from_request_parts(parts, state).await?.0,
+            false,
+        ))
+    }
+}
+async fn widget_ticket(
+    State(s): State<AppState>,
+    Tenant(t): Tenant,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    Ok(Json(json!({"ticket":s.service.widget_ticket(t)?})))
+}
+async fn actions(
+    State(s): State<AppState>,
+    ActionOwner(t, widget): ActionOwner,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let mut list = json!(s.service.actions(t).await?);
+    if widget && let Some(items) = list.as_array_mut() {
+        for item in items {
+            if let Some(fields) = item.as_object_mut() {
+                fields.remove("why");
+            }
+        }
+    }
+    Ok(Json(json!({"actions":list})))
+}
+async fn configure_actions(
+    State(s): State<AppState>,
+    Tenant(t): Tenant,
+    Json(change): Json<vox_core::connections::actions::Change>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    Ok(Json(
+        json!({"actions":s.service.configure_actions(t,change).await?}),
+    ))
+}
+async fn finish_action(
+    State(s): State<AppState>,
+    ActionOwner(t, widget): ActionOwner,
+    Json(input): Json<vox_core::connections::actions::Capture>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if widget && !input.is_mac_widget() {
+        return Err(ApiError(StatusCode::FORBIDDEN, "widget_source"));
+    }
+    if !s.service.kram_enabled() {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "kram_key_missing",
+        ));
+    }
+    s.service.finish_action(t, input).await?;
+    Ok(Json(json!({"ok":true})))
+}
 async fn record_kram(
     State(state): State<AppState>,
     Tenant(tenant): Tenant,
@@ -1157,6 +1221,12 @@ fn app(state: AppState) -> Router {
     Router::new()
         .route("/health/ready", get(ready))
         .route("/v1/connector-accounts/kram", post(record_kram))
+        .route(
+            "/v1/connector-accounts/kram/actions",
+            get(actions).post(configure_actions),
+        )
+        .route("/v1/connector-accounts/kram/ticket", post(widget_ticket))
+        .route("/v1/connector-accounts/kram/finish", post(finish_action))
         .route("/v1/connector-accounts/home/widgets", post(home::widgets))
         .route(
             "/v1/connector-accounts/home",
@@ -1422,7 +1492,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         service = service.with_kram_key(&public, &key)?;
     } else {
-        eprintln!("Kram writes disabled. Configure VOX_KRAM_PUBLIC_KEY.");
+        eprintln!("Actions writes disabled. Configure VOX_KRAM_PUBLIC_KEY.");
     }
     let service = Arc::new(
         service

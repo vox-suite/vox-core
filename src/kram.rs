@@ -33,44 +33,85 @@ impl ModuleFunction for RecordAction {
         model_access: ModelAccess::None,
     };
 }
-static FUNCTIONS: [RegisteredFunction; 1] = [RegisteredFunction::new(&RecordAction)];
+pub(crate) const ACTIONS: &str = "actions";
+pub(crate) struct Configure;
+impl ModuleFunction for Configure {
+    const MODULE: &'static str = MODULE;
+    const FUNCTION: ConnectorFunction = ConnectorFunction {
+        id: "configure_actions",
+        label: "Configure actions",
+        purpose: "Manage personal widget controls",
+        resource: Some(ACTIONS),
+        input_schema: "actions.configure.v1",
+        output_schema: "actions.list.v1",
+        ..RecordAction::FUNCTION
+    };
+}
+pub(crate) struct List;
+impl ModuleFunction for List {
+    const MODULE: &'static str = MODULE;
+    const FUNCTION: ConnectorFunction = ConnectorFunction {
+        id: "list_actions",
+        label: "List actions",
+        purpose: "Show controls and their latest update",
+        operation: FunctionOperation::Read,
+        input_schema: "actions.list.v1",
+        ..Configure::FUNCTION
+    };
+}
+static FUNCTIONS: [RegisteredFunction; 3] = [
+    RegisteredFunction::new(&RecordAction),
+    RegisteredFunction::new(&Configure),
+    RegisteredFunction::new(&List),
+];
 
 pub fn spec() -> ModuleSpec {
-    let fields = ["operation_id", "key_id", "kem", "wrapped_key", "ciphertext"]
-        .into_iter()
-        .map(|name| {
-            let required = true;
-            let kind = if name == "operation_id" {
-                FieldType::Id
-            } else {
-                FieldType::Text
-            };
-            (
-                name.into(),
-                Field {
-                    kind,
-                    required,
-                    nullable: !required,
-                    meaning: None,
-                    choices: vec![],
-                    fields: None,
-                    items: None,
-                },
-            )
-        })
-        .collect();
+    let fields: std::collections::BTreeMap<_, _> =
+        ["operation_id", "key_id", "kem", "wrapped_key", "ciphertext"]
+            .into_iter()
+            .map(|name| {
+                let required = true;
+                let kind = if name == "operation_id" {
+                    FieldType::Id
+                } else {
+                    FieldType::Text
+                };
+                (
+                    name.into(),
+                    Field {
+                        kind,
+                        required,
+                        nullable: !required,
+                        meaning: None,
+                        choices: vec![],
+                        fields: None,
+                        items: None,
+                    },
+                )
+            })
+            .collect();
     let mut spec = ModuleSpec::new(
         Manifest {
             module: MODULE.into(),
-            resources: vec![Resource {
-                name: RESOURCE.into(),
-                version: 1,
-                provider_keys: false,
-                fields,
-            }],
+            resources: vec![
+                Resource {
+                    name: RESOURCE.into(),
+                    version: 1,
+                    provider_keys: false,
+                    fields: fields.clone(),
+                },
+                Resource {
+                    name: ACTIONS.into(),
+                    version: 1,
+                    provider_keys: false,
+                    fields: [("sealed".into(), fields["ciphertext"].clone())]
+                        .into_iter()
+                        .collect(),
+                },
+            ],
         },
-        "Kram",
-        "Record a set, reading session or personal action",
+        "Actions",
+        "Record your own actions privately",
         ModuleKind::Module,
     );
     spec.storage.push(StorageAccess {
@@ -79,6 +120,13 @@ pub fn spec() -> ModuleSpec {
         write: true,
         delete: false,
         purpose: "Save private actions",
+    });
+    spec.storage.push(StorageAccess {
+        resource: ACTIONS.into(),
+        read: true,
+        write: true,
+        delete: false,
+        purpose: "Manage widget controls and last update times",
     });
     spec.functions = &FUNCTIONS;
     spec.slots.push(Slot {
@@ -89,7 +137,26 @@ pub fn spec() -> ModuleSpec {
 }
 
 pub async fn initialize(host: &StorageHost) -> Result<()> {
-    host.provision(&spec().manifest()).await
+    let spec = spec();
+    host.provision(&spec.manifest()).await?;
+    // Upgrade only an exact legacy binding. Never widen entry access or revive a revocation.
+    let grants: Vec<_> = spec
+        .storage
+        .iter()
+        .map(crate::policy::Grant::from_access)
+        .collect();
+    host.admin
+        .execute(stmt(
+            "UPDATE vox_storage.bindings SET grants=$3 WHERE module=$1 AND active AND grants=$2",
+            [
+                MODULE.into(),
+                json!(&grants[..1]).into(),
+                json!(grants).into(),
+            ],
+        ))
+        .await
+        .map_err(backend)?;
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -108,7 +175,7 @@ pub struct Entry {
 }
 
 fn invalid() -> StorageError {
-    StorageError::Invalid("Invalid Kram action".into())
+    StorageError::Invalid("Invalid action".into())
 }
 fn text(s: Option<&str>, limit: usize) -> Result<Option<&str>> {
     let value = s.map(str::trim).filter(|s| !s.is_empty());
@@ -182,10 +249,32 @@ pub(crate) async fn record(
     tenant: Uuid,
     input: Entry,
 ) -> Result<()> {
+    append(host, sealer, tenant, input, None).await
+}
+
+pub(crate) async fn append(
+    host: &StorageHost,
+    sealer: &Sealer,
+    tenant: Uuid,
+    input: Entry,
+    detail: Option<serde_json::Value>,
+) -> Result<()> {
     crate::modules::spec(MODULE)
         .ok_or(StorageError::NotFound)?
         .function::<RecordAction>()?;
-    let (create, fingerprint) = sealer.encrypt(tenant, input.create()?)?;
+    let mut draft = input.create()?;
+    if let Some(detail) = detail {
+        draft.data.insert("action".into(), detail);
+    }
+    let (create, fingerprint) = sealer.encrypt(tenant, draft)?;
+    let scope = scope(host, tenant).await?;
+    scope
+        .create_with_fingerprint(RESOURCE, create, fingerprint)
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn scope(host: &StorageHost, tenant: Uuid) -> Result<crate::ScopedStorage> {
     // Serialize first use. A revoked binding must never be silently re-granted.
     let tx = host.admin.begin().await.map_err(backend)?;
     tx.query_one(stmt(
@@ -212,10 +301,7 @@ pub(crate) async fn record(
         }
     };
     tx.commit().await.map_err(backend)?;
-    scope
-        .create_with_fingerprint(RESOURCE, create, fingerprint)
-        .await?;
-    Ok(())
+    Ok(scope)
 }
 
 #[cfg(test)]

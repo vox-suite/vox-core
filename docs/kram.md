@@ -1,4 +1,4 @@
-# Kram storage and deployment
+# Actions storage and deployment
 
 ## Enable writes
 
@@ -11,9 +11,18 @@ umask 077
 cargo run --offline --locked --example kram_keygen -- /path/to/new/recovery.mlkem768 > public.env
 ```
 
-Use the base64 value as the deployment variable `VOX_KRAM_PUBLIC_KEY` for the Oracle workflow, or add the assignment to the service's `core.env` and restart Core. Only the public value goes to Core. A missing key disables Kram writes with HTTP 503. Invalid configured keys fail startup. Core provisions the encrypted resource through StorageHost at startup. A new public key applies to subsequent entries. Retain previous recovery keys indexed by SHA-256 of their raw public key bytes.
+Use the base64 value as the deployment variable `VOX_KRAM_PUBLIC_KEY` for the Oracle workflow, or add the assignment to the service's `core.env` and restart Core. Only the public value goes to Core. A missing key disables Actions writes with HTTP 503. Invalid configured keys fail startup. Core provisions the encrypted resource through StorageHost at startup. A new public key applies to subsequent entries. Retain previous recovery keys indexed by SHA-256 of their raw public key bytes.
 
-## Record one action
+## Actions controls
+
+The user-facing module is Actions. The stable module ID and API base remain `kram` and `/v1/connector-accounts/kram`. Deploy Core before updating clients. Startup adds the separate controls resource only to active bindings with exactly the original grant. Entry reads remain disabled.
+
+* GET `/actions` returns an initially empty list of definitions with nullable `last_at` timestamps. No recorded values are returned.
+* POST `/actions` accepts `{"add":{"id":"<uuid>","name":"<name>","icon":"<glyph>","mode":"count"}}` or `{"hide":"<uuid>"}`. Add accepts an optional `why`. Use a fresh ID for each definition. The controls document is encrypted with Core’s connector cipher and tenant context. Hidden definitions remain available for delayed submissions.
+* POST `/finish` accepts `action_id`, a fresh `operation_id`, `occurred_at`, `time_zone`, `source` and a mode-specific `value`. Mark omits the value. Count and time take positive integers, with time measured in minutes. Measure uses a decimal and the configured unit. Pick takes a zero-based index into the configured options. Core seals the resolved activity, mode, selected label or amount, reason, icon and identifier in the entry. It then advances the timestamp using revision checks. Retry the identical payload after an ambiguous failure.
+* POST `/ticket` requires a signed-in user. The 24-hour widget capability in `x-vox-widget` permits listing controls without the reason and submitting Mac widget entries. It cannot change settings or read entries.
+
+## Compatibility with earlier clients
 
 Send an authenticated POST to `/v1/connector-accounts/kram`. Derive identity from the authenticated session. Example request
 
@@ -37,7 +46,7 @@ HTTP 200 with `{"ok":true}` confirms storage. Replay a lost acknowledgment with 
 
 ## Storage boundary
 
-The client sends the request over the configured HTTPS connection. Core sees the plaintext for validation, then encrypts before storage. This protection covers the database payload. Account and operation IDs, storage timestamps, key IDs, ciphertext lengths and receipts remain metadata. Pending jobs use the device's separate local encryption until acknowledgment.
+The client sends the request over the configured HTTPS connection. Core sees the plaintext for validation, then encrypts before storage. This protection covers the database payload. Account and operation IDs, storage timestamps, key IDs, ciphertext lengths and receipts remain metadata. The desktop app and Android encrypt queued entries locally. WidgetKit keeps display state and an unconfirmed submission in its sandbox until the widget gets confirmation.
 
 Schema v1 uses an independent random 32-byte data key for each AES-256-GCM entry. AWS-LC encapsulates a new shared secret under the ML-KEM-768 public key. HKDF-SHA256 derives a wrapping key using the authenticated context as salt and `vox.kram.wrap.v1` as info. A second AES-256-GCM operation wraps the data key. Both use the UTF-8 context `vox.kram.v1:{tenant_uuid}:{operation_uuid}:{key_id}` as associated data. The key ID is lowercase hex SHA-256 of the raw public key. The kem field is standard base64 of the encapsulation. The wrapped_key and ciphertext fields are standard base64 of a 12-byte nonce, sealed bytes and 16-byte tag. The test-only recovery routine in src/kram/envelope.rs verifies key serialization and round trips. There is no decryption endpoint.
 
