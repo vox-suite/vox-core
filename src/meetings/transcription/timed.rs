@@ -17,8 +17,7 @@ pub(super) fn parse(response: &Value, length: u64) -> Result<(Vec<Segment>, bool
     if response["status"] != "completed" {
         return Err(Error::Provider);
     }
-    let mut turns: Vec<Segment> = vec![];
-    let mut previous = None;
+    let mut words = Vec::new();
     let mut foreign = false;
     let mut seen = false;
     for part in response["steps"]
@@ -50,38 +49,62 @@ pub(super) fn parse(response: &Value, length: u64) -> Result<(Vec<Segment>, bool
             if start_ms >= length
                 || end_ms < start_ms
                 || token.len() > 4000
-                || turns.last().is_some_and(|s| s.start_ms > start_ms)
+                || words.len() >= 30_000
             {
                 return Err(Error::Provider);
             }
             let end_ms = end_ms.max(start_ms + 1);
-            let speaker = word["speaker"].as_str();
+            let speaker = match &word["speaker"] {
+                Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            };
             if let Some(language) = word["language_code"].as_str() {
                 foreign |= !matches!(language.split('-').next(), Some("en" | "hi" | "und"));
             }
-            if let Some(turn) = turns.last_mut().filter(|t| {
-                speaker == previous
-                    && start_ms <= t.end_ms + 550
-                    && end_ms <= t.start_ms + 9000
-                    && t.text.len() + token.len() < 4000
-                    && !t.text.ends_with(['.', '?', '!', '।'])
-            }) {
-                turn.end_ms = turn.end_ms.max(end_ms);
-                turn.text.push(' ');
-                turn.text.push_str(token);
-            } else {
-                turns.push(Segment {
-                    start_ms,
-                    end_ms,
-                    text: token.to_owned(),
-                });
-            }
-            previous = speaker;
+            words.push((start_ms, end_ms, speaker, token));
             count += 1;
         }
         if count == 0 {
             return Err(Error::Provider);
         }
+    }
+    // The provider can emit simultaneous speakers in separate blocks. Restore
+    // chronological order while preserving the original order at equal offsets.
+    words.sort_by_key(|word| word.0);
+    let mut turns: Vec<Segment> = vec![];
+    let mut latest = std::collections::HashMap::new();
+    let mut last_word: Option<(usize, u64, u64)> = None;
+    for (start_ms, end_ms, speaker, token) in words {
+        let previous = latest.get(&speaker).copied().filter(|&i: &usize| {
+            let turn = &turns[i];
+            // Use word order here. Extending an earlier speaker's turn
+            // does not make it the last entry in the ordered output.
+            let continues = last_word.is_some_and(|(index, start, end)| {
+                index == i || (speaker.is_some() && (start < turn.end_ms || end > start_ms))
+            });
+            continues
+                && start_ms <= turn.end_ms + 550
+                && end_ms <= turn.start_ms + 9000
+                && turn.text.len() + token.len() < 4000
+                && !turn.text.ends_with(['.', '?', '!', '।'])
+        });
+        let index = if let Some(i) = previous {
+            let turn = &mut turns[i];
+            turn.end_ms = turn.end_ms.max(end_ms);
+            turn.text.push(' ');
+            turn.text.push_str(token);
+            i
+        } else {
+            latest.insert(speaker, turns.len());
+            turns.push(Segment {
+                start_ms,
+                end_ms,
+                text: token.to_owned(),
+            });
+            turns.len() - 1
+        };
+        last_word = Some((index, start_ms, end_ms));
     }
     if !seen || turns.len() > 1500 {
         return Err(Error::Provider);
@@ -110,6 +133,44 @@ mod tests {
                 1000
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn overlapping_speaker_blocks_survive_in_time_order() {
+        let w = |s, t, a, b| json!({"type":"word_info","text":t,"speaker":s,"start_offset":a,"end_offset":b});
+        let reply = json!({"status":"completed","steps":[{"content":[{"text":"speech","annotations":[
+            w(1,"Ship","0s","0.5s"),w(1,"Friday","0.55s","1s"),
+            w(2,"Hold","0.2s","0.6s"),w(2,"on","0.62s","1.1s"),
+            w(3,"Why","1.1s","1.2s"),w(2,"Testing","1.2s","1.5s")
+        ]}]}]});
+        let (turns, _) = parse(&reply, 1500).unwrap();
+        let result: Vec<_> = turns
+            .iter()
+            .map(|s| (s.start_ms, s.end_ms, s.text.as_str()))
+            .collect();
+        assert_eq!(
+            result,
+            [
+                (0, 1000, "Ship Friday"),
+                (200, 1100, "Hold on"),
+                (1100, 1200, "Why"),
+                (1200, 1500, "Testing")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_completed_interruption_does_not_absorb_the_next_reply() {
+        let w = |s, t, a, b| json!({"type":"word_info","text":t,"speaker":s,"start_offset":a,"end_offset":b});
+        let reply = json!({"status":"completed","steps":[{"content":[{"text":"speech","annotations":[
+            w("A","Ship","0s","0.4s"), w("B","When","0.1s","0.3s"),
+            w("A","Friday","0.4s","0.6s"), w("B","Great","0.6s","1s")
+        ]}]}]});
+        let (turns, _) = parse(&reply, 1000).unwrap();
+        assert_eq!(
+            turns.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(),
+            ["Ship Friday", "When", "Great"]
         );
     }
 }
