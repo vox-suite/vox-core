@@ -400,6 +400,7 @@ struct ChatInput {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct VoiceTurn {
+    blueprint: Option<vox_core::agent::blueprint::Context>,
     desktop_session: Option<Uuid>,
     #[serde(default)]
     identity: AgentIdentity,
@@ -511,6 +512,16 @@ async fn voice_reply(
             .map(|tenant| (state.service.as_ref(), tenant)),
         None => None,
     };
+    if let Some(context) = turn.blueprint {
+        if scope.is_none() {
+            return Err(ApiError(StatusCode::FORBIDDEN, "desktop_session_required"));
+        }
+        return agent
+            .blueprint_reply(&turn.transcript, context)
+            .await
+            .map(Json)
+            .map_err(agent_error);
+    }
     let reply = agent
         .scoped_voice_reply(&turn.identity, &turn.history, &turn.transcript, scope)
         .await
@@ -818,6 +829,29 @@ async fn analyze_meeting(
         value["suggested_title"] = json!(title);
     }
     Ok(Json(value))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BlueprintInput {
+    message: String,
+    blueprint: vox_core::agent::blueprint::Context,
+}
+
+async fn blueprint_chat(
+    State(state): State<AppState>,
+    Tenant(_): Tenant,
+    Json(input): Json<BlueprintInput>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let agent = state.agent.as_ref().ok_or(ApiError(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "agent_unavailable",
+    ))?;
+    agent
+        .blueprint_reply(&input.message, input.blueprint)
+        .await
+        .map(Json)
+        .map_err(agent_error)
 }
 
 async fn agent_chat(
@@ -1153,6 +1187,10 @@ fn app(state: AppState) -> Router {
             get(get_identity).post(save_identity),
         )
         .route("/v1/connector-accounts/agent/chat", post(agent_chat))
+        .route(
+            "/v1/connector-accounts/agent/blueprint",
+            post(blueprint_chat),
+        )
         .route(
             "/v1/connector-accounts/tasks",
             get(task_list::list).post(create_task),

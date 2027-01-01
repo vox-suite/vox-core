@@ -14,6 +14,7 @@ pub struct VoiceTicket {
 
 #[derive(Serialize)]
 pub struct DesktopVoiceSession {
+    pub blueprint_v1: bool,
     pub session_id: Uuid,
     pub identity: AgentIdentity,
 }
@@ -72,6 +73,7 @@ impl ConnectionService {
             .map_err(|_| vox_connections::StorageError::Backend)?
             .unwrap_or_default();
         Ok(Some(DesktopVoiceSession {
+            blueprint_v1: true,
             session_id: crate::column(&row, "session_id")?,
             identity,
         }))

@@ -1,3 +1,4 @@
+pub mod blueprint;
 mod discovery;
 pub mod recap;
 mod tasks;
@@ -1125,6 +1126,32 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let agent = Agent::new("test-model".into(), "test-key".into(), url).unwrap();
         (agent, model, server)
+    }
+
+    #[tokio::test]
+    async fn blueprint_keeps_the_client_token_and_never_offers_tools() {
+        let operation = json!({"kind":"sheet","topic":"integrals","count":2048});
+        let plan = json!({"reply":"Here are the worked integrals.","operations":[operation]});
+        let (agent, model, server) = mock_model([json!({"choices":[{
+            "finish_reason":"stop","message":{"role":"assistant","content":plan.to_string()}
+        }]})])
+        .await;
+        let token = Uuid::from_u128(27);
+        let context = serde_json::from_value(json!({
+            "token":token,"total":0,"revision":0,"title":"Untitled sheet",
+            "selected":null,"steps":[],"links":[]
+        }))
+        .unwrap();
+        let answer = agent
+            .blueprint_reply("Write 2048 integrals", context)
+            .await
+            .unwrap();
+        assert_eq!(answer["blueprint"]["token"], json!(token));
+        assert_eq!(answer["blueprint"]["operations"], plan["operations"]);
+        let requests = &model.lock().unwrap().requests;
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].get("tools").is_none());
+        server.abort();
     }
 
     #[tokio::test]
