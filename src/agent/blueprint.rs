@@ -8,6 +8,9 @@ use uuid::Uuid;
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Context {
+    // Only a short tail of this sheet's conversation goes to the agent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recent: Vec<(String, String)>,
     #[serde(default)]
     tutor: bool,
     #[serde(default)]
@@ -341,6 +344,10 @@ impl Agent {
         let mut graph = Graph::default();
         if message.trim().is_empty()
             || message.len() > MAX_MESSAGE_BYTES
+            || context.recent.len() > 8
+            || context.recent.iter().any(|(from, text)| {
+                !matches!(from.as_str(), "user" | "vox") || text.len() > 1024
+            })
             || context.total > 2048
             || context
                 .playback

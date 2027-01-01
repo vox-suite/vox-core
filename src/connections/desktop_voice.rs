@@ -14,6 +14,7 @@ pub struct VoiceTicket {
 
 #[derive(Serialize)]
 pub struct DesktopVoiceSession {
+    pub tenant_id: Uuid,
     pub blueprint_v1: bool,
     pub session_id: Uuid,
     pub identity: AgentIdentity,
@@ -59,7 +60,7 @@ impl ConnectionService {
                 SELECT started.id,claimed.tenant_id FROM started JOIN claimed ON started.id=claimed.session_id
                 JOIN auth.users account ON account.id=claimed.tenant_id
              )
-             SELECT claimed.session_id, identity.identity FROM claimed JOIN started ON started.id = claimed.session_id
+             SELECT claimed.session_id, claimed.tenant_id, identity.identity FROM claimed JOIN started ON started.id = claimed.session_id
              LEFT JOIN vox_connectors.agent_identities identity ON identity.tenant_id = claimed.tenant_id",
             [ticket_hash(ticket).into()],
         )).await.map_err(crate::backend)?;
@@ -73,6 +74,7 @@ impl ConnectionService {
             .map_err(|_| vox_connections::StorageError::Backend)?
             .unwrap_or_default();
         Ok(Some(DesktopVoiceSession {
+            tenant_id: crate::column(&row, "tenant_id")?,
             blueprint_v1: true,
             session_id: crate::column(&row, "session_id")?,
             identity,
