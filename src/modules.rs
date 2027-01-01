@@ -103,6 +103,7 @@ static CATALOG: LazyLock<Vec<ModuleSpec>> = LazyLock::new(|| {
         crate::finance::spec(),
         crate::meetings::spec(),
         crate::tasks::spec(),
+        crate::kram::spec(),
         crate::home::spec(),
     ];
     specs.extend(Provider::ALL.map(Provider::module_spec));
@@ -198,7 +199,10 @@ pub fn module_catalog(
                 crate::timeline::capabilities()
             } else if matches!(
                 spec.id.as_str(),
-                crate::tasks::MODULE | crate::home::MODULE | crate::connections::fold::MODULE
+                crate::tasks::MODULE
+                    | crate::kram::MODULE
+                    | crate::home::MODULE
+                    | crate::connections::fold::MODULE
             ) {
                 serde_json::json!(spec.functions)
             } else if spec.id == crate::finance::MODULE {

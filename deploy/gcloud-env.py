@@ -55,6 +55,8 @@ def main(destination):
         return urlunsplit(admin._replace(netloc=netloc, query=urlencode(query)))
 
     provider = {}
+    if public := os.environ.get("VOX_KRAM_PUBLIC_KEY"):
+        provider["VOX_KRAM_PUBLIC_KEY"] = public
     if model := os.environ.get("VOX_AGENT_MODEL"):
         credential = "GEMINI_API_KEY" if model.startswith("gemini-") else "OPENAI_API_KEY"
         provider.update(VOX_AGENT_MODEL=model)

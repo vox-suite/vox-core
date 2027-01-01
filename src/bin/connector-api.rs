@@ -31,6 +31,9 @@ mod activity_socket;
 mod activity_test;
 #[path = "connector-api/home.rs"]
 mod home;
+#[cfg(test)]
+#[path = "connector-api/kram_test.rs"]
+mod kram_test;
 #[path = "connector-api/meeting_mcp.rs"]
 mod meeting_mcp;
 #[path = "connector-api/meeting_transcription.rs"]
@@ -302,6 +305,10 @@ async fn load_topology(
     let (mut modules, mut edges) =
         vox_core::module_catalog(providers, state.agent.is_some(), timeline_instance);
     for module in &mut modules {
+        if module["id"] == vox_core::kram::MODULE {
+            module["instance_id"] = json!(instance(vox_core::kram::MODULE));
+            module["available"] = json!(state.service.kram_enabled());
+        }
         if module["id"] == vox_core::finance::MODULE {
             module["instance_id"] = json!(finance_instance);
         }
@@ -530,6 +537,21 @@ async fn review_actions(
     state.service.schedule_meeting_tasks(t, id);
     Ok(StatusCode::NO_CONTENT)
 }
+async fn record_kram(
+    State(state): State<AppState>,
+    Tenant(tenant): Tenant,
+    Json(input): Json<vox_core::kram::Entry>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !state.service.kram_enabled() {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "kram_key_missing",
+        ));
+    }
+    state.service.record_kram(tenant, input).await?;
+    Ok(Json(json!({"ok":true})))
+}
+
 async fn create_task(
     State(state): State<AppState>,
     Tenant(t): Tenant,
@@ -1100,6 +1122,7 @@ async fn no_store(mut response: Response) -> Response {
 fn app(state: AppState) -> Router {
     Router::new()
         .route("/health/ready", get(ready))
+        .route("/v1/connector-accounts/kram", post(record_kram))
         .route("/v1/connector-accounts/home/widgets", post(home::widgets))
         .route(
             "/v1/connector-accounts/home",
@@ -1351,11 +1374,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     vox_core::finance::Finance::initialize(&storage).await?;
     vox_core::meetings::Meetings::initialize(&storage).await?;
     vox_core::tasks::Tasks::initialize(&storage).await?;
+    vox_core::kram::initialize(&storage).await?;
     vox_core::connections::playstation_history::initialize(&storage).await?;
     storage.provision(&github::manifest()).await?;
     storage.provision(&devrev::manifest()).await?;
+    let mut service = ConnectionService::new(storage, &key, spotify, playstation)?;
+    if let Ok(public) = env::var("VOX_KRAM_PUBLIC_KEY")
+        && !public.trim().is_empty()
+    {
+        service = service.with_kram_key(&public, &key)?;
+    } else {
+        eprintln!("Kram writes disabled. Configure VOX_KRAM_PUBLIC_KEY.");
+    }
     let service = Arc::new(
-        ConnectionService::new(storage, &key, spotify, playstation)?
+        service
             .with_task_agent(agent.clone())
             .with_more_providers(google, gmail, devrev)
             .with_activity_providers(github::Client::new()?, steam),

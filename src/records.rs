@@ -360,7 +360,8 @@ impl ResourceTransaction<'_> {
 
     async fn commit_write(self) -> Result<()> {
         self.tx.commit().await.map_err(backend)?;
-        if self.changed {
+        // A private capture must not surface as a dated event in Connections.
+        if self.changed && self.scope.module != crate::kram::MODULE {
             self.scope.activity.publish(
                 self.scope.tenant,
                 Activity::CanvasActivity {
@@ -457,11 +458,14 @@ fn fingerprint(action: &str, id: Option<Uuid>, input: &impl Serialize) -> Result
     Ok(Sha256::digest(bytes).to_vec())
 }
 
-#[async_trait::async_trait]
-impl Storage for ScopedStorage {
-    async fn create(&self, resource: &str, input: Create) -> Result<Receipt> {
+impl ScopedStorage {
+    pub(crate) async fn create_with_fingerprint(
+        &self,
+        resource: &str,
+        input: Create,
+        fingerprint: Vec<u8>,
+    ) -> Result<Receipt> {
         let mut store = self.resource(resource, Operation::Write).await?;
-        let fingerprint = fingerprint("create", None, &input)?;
         if let Some(receipt) = store.previous(input.operation_id, &fingerprint).await? {
             return Ok(receipt);
         }
@@ -469,7 +473,14 @@ impl Storage for ScopedStorage {
         let receipt = store.insert(&data, None, None).await?;
         store.finish(input.operation_id, fingerprint, receipt).await
     }
-
+}
+#[async_trait::async_trait]
+impl Storage for ScopedStorage {
+    async fn create(&self, resource: &str, input: Create) -> Result<Receipt> {
+        let fingerprint = fingerprint("create", None, &input)?;
+        self.create_with_fingerprint(resource, input, fingerprint)
+            .await
+    }
     async fn get(&self, resource: &str, id: Uuid) -> Result<Option<Record>> {
         let (record, tx) = self.read_bound(resource, id).await?;
         tx.commit().await.map_err(backend)?;

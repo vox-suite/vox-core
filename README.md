@@ -192,3 +192,5 @@ Apply the task checklist migration before running Core. Configure the Vox agent 
 Core estimates remaining hands-on time for new suggested and confirmed tasks after task writes. Loading Tasks schedules a background pass for existing gaps. The account's configured Vox agent receives batches of up to eight tasks with relevant examples from the same account. Completed tasks and user-provided estimates are context, never measured work time. Where allowed, Core adds linked meeting summary excerpts and matching stored DevRev work. It does not read meeting transcripts for estimation.
 
 The task response exposes `remaining_minutes` and `effort_sources`. A nonempty source list marks a Vox estimate. Posting `{"remaining_minutes":45}` pins a manual estimate, and `{"remaining_minutes":null}` returns to automatic mode. Editing a checklist or description invalidates automatic estimates. Manual estimates survive replanning. Updates use revision checks to preserve changes made while the model was running.
+
+See [Kram storage and deployment](docs/kram.md) for the private capture node and public key configuration.

@@ -203,6 +203,7 @@ impl Credentials {
 pub struct ConnectionService {
     storage: StorageHost,
     cipher: Cipher,
+    kram: Option<crate::kram::Sealer>,
     spotify: Option<spotify::Client>,
     playstation: Option<playstation::Client>,
     google: Option<(google::Client, url::Url)>,
@@ -215,6 +216,29 @@ pub struct ConnectionService {
 }
 
 impl ConnectionService {
+    pub fn with_kram_key(mut self, public: &str, key: &[u8; 32]) -> Result<Self> {
+        self.kram = Some(crate::kram::Sealer::new(public, key)?);
+        Ok(self)
+    }
+
+    pub fn kram_enabled(&self) -> bool {
+        self.kram.is_some()
+    }
+
+    pub async fn record_kram(
+        &self,
+        tenant: Uuid,
+        input: crate::kram::Entry,
+    ) -> vox_connections::Result<()> {
+        crate::kram::record(
+            &self.storage,
+            self.kram.as_ref().ok_or(StorageError::Backend)?,
+            tenant,
+            input,
+        )
+        .await
+    }
+
     pub fn tasks(&self) -> crate::tasks::Tasks<'_> {
         crate::tasks::Tasks::from_host(&self.storage)
     }
@@ -292,6 +316,7 @@ impl ConnectionService {
         Ok(Self {
             storage,
             cipher: Cipher::new(key)?,
+            kram: None,
             spotify,
             playstation,
             google: None,

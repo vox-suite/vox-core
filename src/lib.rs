@@ -4,6 +4,7 @@ mod changes;
 pub mod connections;
 pub mod finance;
 pub mod home;
+pub mod kram;
 pub mod meetings;
 pub mod module_links;
 pub mod modules;
