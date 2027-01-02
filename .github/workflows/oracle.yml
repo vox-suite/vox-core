@@ -20,6 +20,72 @@ permissions:
   contents: read
 
 jobs:
+  voice-check:
+    if: github.ref == 'refs/heads/deploy/oracle' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    environment: oracle
+    timeout-minutes: 4
+    steps:
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@v3
+      - name: Probe gateway streaming
+        shell: python
+        run: |
+          """Check the configured LLM gateway with synthetic text, logging only protocol metadata."""
+          import json
+          import subprocess
+          import time
+          import urllib.error
+          import urllib.request
+
+          key = subprocess.check_output([
+              "gcloud", "secrets", "versions", "access", "latest",
+              "--project=vox-agent-507800", "--secret=ASSEMBLYAI_API_KEY",
+          ], text=True).strip()
+
+          def probe(model, with_tools):
+              payload = dict(model=model, messages=[
+                  dict(role="system", content="Answer spoken questions briefly."),
+                  dict(role="user", content="What is the capital of France?")
+              ], stream=True, max_tokens=1024)
+              if with_tools:
+                  payload["tools"] = [dict(type="function", function=dict(name="clock",
+                      description="Get current time", parameters=dict(type="object", properties={})))]
+              req = urllib.request.Request("https://llmgw.us.assemblyai.com/v1/chat/completions",
+                  data=json.dumps(payload).encode(), headers={"Authorization": key,"Content-Type":"application/json"})
+              print(model, "tools", with_tools)
+              start = time.monotonic()
+              try:
+                  with urllib.request.urlopen(req, timeout=10) as resp:
+                      print(resp.status, resp.headers.get_content_type())
+                      first = True
+                      for line in resp:
+                          if not line.startswith(b"data:") or line[5:].strip()==b"[DONE]":
+                              continue
+                          frame = json.loads(line[5:])
+                          if "choices" not in frame:
+                              print("missing choices", "error" in frame)
+                              continue
+                          for c in frame["choices"]:
+                              if first and c.get("delta",{}).get("content"):
+                                  print("first text ms", round((time.monotonic()-start)*1000))
+                                  first = False
+                              if c.get("finish_reason"):
+                                  print("completed",c["finish_reason"]=="stop")
+              except urllib.error.HTTPError as e:
+                  data = e.read(4096).lower()
+                  print(e.code,[s for s in ("model","tools","parameter","invalid","credit","region","access","tier","stream","authorization","balance","billing","permission","unsupported","available","not found") if s.encode() in data])
+          for model in ("assemblyai-gemma-4-31b","gemma-4-31b"):
+              for with_tools in (False,True):
+                  probe(model, with_tools)
+
   verify:
     runs-on: ${{ (inputs.platform == 'linux/amd64' || github.ref == 'refs/heads/deploy/oracle') && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 35
