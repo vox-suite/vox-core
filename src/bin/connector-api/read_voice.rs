@@ -13,8 +13,11 @@ pub(super) fn start(
     turn: VoiceTurn,
     session: Option<Uuid>,
     confirmation: Option<oneshot::Receiver<()>>,
+    preview: Option<(usize, mpsc::Sender<Value>)>,
 ) -> Frames {
-    let (tx, rx) = mpsc::channel(16);
+    // A draft has no consumer until confirmation. Leave room for a
+    // multi-sentence answer to finish without blocking on its own deltas.
+    let (tx, rx) = mpsc::channel(if preview.is_some() { 128 } else { 16 });
     tokio::spawn(async move {
         let stream = vox_core::agent::VoiceStream {
             tx: &tx,
@@ -33,6 +36,17 @@ pub(super) fn start(
             )
             .await
         {
+            // Only complete, bounded speech may reach the Bridge's private
+            // buffer. Keep the original frames for the authoritative stream.
+            if let Some((revision, out)) = preview
+                && !tx.is_closed()
+                && result.as_object().is_some_and(|o| o.len() == 1)
+                && let Some(text) = result["reply"]
+                    .as_str()
+                    .filter(|s| !s.is_empty() && s.len() <= 640)
+            {
+                let _ = out.try_send(json!({"preview":revision, "speech":text}));
+            }
             let _ = tx.send(json!({"result":result})).await;
         }
     });
@@ -62,16 +76,24 @@ fn matches_final(mut draft: Value, confirmed: &Value) -> bool {
     if draft == *confirmed {
         return true;
     }
-    // Only a newly appended sentence terminator is harmless. Never remove
-    // existing punctuation or guess the meaning of changed words/symbols.
+    // Normalize spacing and apostrophe typography. Keep case, numbers,
+    // existing punctuation and symbols. STT can append a sentence terminator.
     let Some(text) = draft["transcript"].as_str() else {
         return false;
     };
-    if !text.ends_with(char::is_alphanumeric)
-        || confirmed["transcript"]
-            .as_str()
-            .and_then(|s| s.strip_suffix(['.', '?', '!']))
-            != Some(text)
+    let Some(final_text) = confirmed["transcript"].as_str() else {
+        return false;
+    };
+    let words = |s: &str| {
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .replace('’', "'")
+    };
+    let a = words(text);
+    let b = words(final_text);
+    if a != b
+        && !(a.ends_with(char::is_alphanumeric) && b.strip_suffix(['.', '?', '!']) == Some(&a))
     {
         return false;
     }
@@ -161,10 +183,77 @@ impl VoiceTurn {
     }
 }
 
+// The private stream is opt-in and only available to an authenticated
+// Bridge. No HTTP response headers can promote a draft. Only the commit
+// frame, emitted after the complete request and gate, enables delivery.
+pub(super) fn duplex(
+    state: AppState,
+    headers: HeaderMap,
+    request: axum::extract::Request,
+) -> Response {
+    let (out, rx) = mpsc::channel::<Value>(16);
+    tokio::spawn(async move {
+        let read = receive(&state, &headers, request, Some(out.clone()));
+        let result = tokio::select! {
+            biased;
+            _ = out.closed() => return,
+            result = read => result,
+        };
+        let Ok((turn, Some(tenant), ms, Some(session), count, prepared)) = result else {
+            return;
+        };
+        let Some(agent) = state.agent else { return };
+        let lead = prepared.as_ref().map(|(lead, _)| *lead);
+        let mut frames = match prepared {
+            Some((_, rx)) => rx,
+            None => start(
+                agent,
+                state.service,
+                tenant,
+                turn,
+                Some(session),
+                None,
+                None,
+            ),
+        };
+        if out
+            .send(json!({"commit":true,"drafts":count,"lead_ms":lead,"owner_ms":ms}))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = out.closed() => return,
+                item = frames.recv() => item,
+            };
+            let Some(frame) = next else { return };
+            if out.send(frame).await.is_err() {
+                return;
+            }
+        }
+    });
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        let line = format!("{}\n", rx.recv().await?);
+        Some((Ok::<_, std::convert::Infallible>(line), rx))
+    });
+    (
+        [
+            ("content-type", "application/x-ndjson"),
+            ("x-vox-preview", "1"),
+        ],
+        axum::body::Body::from_stream(stream),
+    )
+        .into_response()
+}
+
 pub(super) async fn receive(
     state: &AppState,
     headers: &HeaderMap,
     request: axum::extract::Request,
+    preview: Option<mpsc::Sender<Value>>,
 ) -> Result<(VoiceTurn, Option<Uuid>, u128, Option<Uuid>, usize, Prepared), ApiError> {
     use axum::extract::FromRequest;
     let early = headers
@@ -195,8 +284,10 @@ pub(super) async fn receive(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "agent_unavailable",
             ))?;
+            let mut revision = 0;
             let (turn, count, draft) =
                 framed(request.into_body(), id, owner, headers, |turn, wait| {
+                    revision += 1;
                     start(
                         agent.clone(),
                         state.service.clone(),
@@ -204,6 +295,7 @@ pub(super) async fn receive(
                         turn,
                         Some(id),
                         Some(wait),
+                        preview.clone().map(|out| (revision, out)),
                     )
                 })
                 .await?;
@@ -274,6 +366,11 @@ mod tests {
 
     #[test]
     fn never_reuses_a_changed_request() {
+        assert!(matches_final(
+            turn("Don’t   add  12"),
+            &turn("Don't add 12.")
+        ));
+        assert!(!matches_final(turn("Add 1 2"), &turn("Add 12")));
         let original = turn("Add 12");
         assert!(matches_final(original.clone(), &turn("Add 12.")));
         for changed in [

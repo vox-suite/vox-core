@@ -512,8 +512,16 @@ async fn voice_reply(
         StatusCode::SERVICE_UNAVAILABLE,
         "agent_unavailable",
     ))?;
+    if headers.get("x-vox-preview").is_some_and(|v| v == "1")
+        && headers.contains_key("x-vox-desktop")
+        && headers
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|v| v == "application/x-ndjson")
+    {
+        return Ok(read_voice::duplex(state, headers, request));
+    }
     let (turn, owner, lookup_ms, early, drafts, prepared) =
-        read_voice::receive(&state, &headers, request).await?;
+        read_voice::receive(&state, &headers, request, None).await?;
     let scope = owner.map(|tenant| (state.service.as_ref(), tenant));
     // Keep the legacy JSON contract for phone, drawings, and older Bridges.
     if turn.blueprint.is_none()
@@ -529,6 +537,7 @@ async fn voice_reply(
                 tenant,
                 turn,
                 early,
+                None,
                 None,
             ),
         };
