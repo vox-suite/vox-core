@@ -1,4 +1,5 @@
 pub mod actions;
+pub mod blueprints;
 pub mod agent_identity;
 mod contract;
 mod credentials;

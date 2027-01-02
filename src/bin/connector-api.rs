@@ -305,6 +305,10 @@ async fn load_topology(
     let (mut modules, mut edges) =
         vox_core::module_catalog(providers, state.agent.is_some(), timeline_instance);
     for module in &mut modules {
+        if module["id"] == vox_core::connections::blueprints::MODULE {
+            module["available"] = json!(state.service.blueprints_enabled());
+            module["instance_id"] = json!(instance(vox_core::connections::blueprints::MODULE));
+        }
         if module["id"] == vox_core::kram::MODULE {
             module["instance_id"] = json!(instance(vox_core::kram::MODULE));
             module["available"] = json!(state.service.kram_enabled());
@@ -902,6 +906,27 @@ struct BlueprintInput {
     blueprint: vox_core::agent::blueprint::Context,
 }
 
+async fn saved_sheets(
+    State(s): State<AppState>,
+    Tenant(t): Tenant,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    Ok(Json(s.service.saved_sheets(t).await?))
+}
+async fn open_sheet(
+    State(s): State<AppState>,
+    Tenant(t): Tenant,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    Ok(Json(s.service.open_sheet(t, id).await?))
+}
+async fn save_sheet(
+    State(s): State<AppState>,
+    Tenant(t): Tenant,
+    Json(input): Json<vox_core::connections::blueprints::SaveSheet>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    Ok(Json(s.service.save_sheet(t, input).await?))
+}
+
 async fn blueprint_chat(
     State(state): State<AppState>,
     Tenant(_): Tenant,
@@ -1258,10 +1283,6 @@ fn app(state: AppState) -> Router {
         )
         .route("/v1/connector-accounts/agent/chat", post(agent_chat))
         .route(
-            "/v1/connector-accounts/agent/blueprint",
-            post(blueprint_chat),
-        )
-        .route(
             "/v1/connector-accounts/tasks",
             get(task_list::list).post(create_task),
         )
@@ -1347,6 +1368,19 @@ fn app(state: AppState) -> Router {
         )
         .route("/v1/connector-accounts/{instance}/sync", post(sync))
         .layer(DefaultBodyLimit::max(12 * 1024))
+        .route(
+            "/v1/connector-accounts/agent/blueprint",
+            post(blueprint_chat).layer(DefaultBodyLimit::max(32 * 1024)),
+        )
+        .route(
+            "/v1/connector-accounts/blueprints",
+            get(saved_sheets)
+                .post(save_sheet)
+                .layer(DefaultBodyLimit::max(
+                    vox_core::connections::blueprints::MAX_BYTES,
+                )),
+        )
+        .route("/v1/connector-accounts/blueprints/{id}", get(open_sheet))
         .route(
             "/internal/voice/reply",
             post(voice_reply).layer(DefaultBodyLimit::max(256 * 1024)),
@@ -1477,7 +1511,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let agent = Agent::from_env()?.map(Arc::new);
-    let storage = connect_storage(&admin, &runtime).await?;
+    let mut storage = connect_storage(&admin, &runtime).await?;
+    if let Ok(bucket) = env::var("VOX_BLUEPRINT_BUCKET")
+        && !bucket.trim().is_empty()
+    {
+        let bucket = object_store::aws::AmazonS3Builder::from_env()
+            .with_bucket_name(bucket)
+            .build()?;
+        storage.enable_blueprints(Arc::new(bucket)).await?;
+    } else {
+        eprintln!("Blueprint storage unavailable. Configure VOX_BLUEPRINT_BUCKET.");
+    }
     vox_core::timeline::Timeline::initialize(&storage).await?;
     vox_core::finance::Finance::initialize(&storage).await?;
     vox_core::meetings::Meetings::initialize(&storage).await?;

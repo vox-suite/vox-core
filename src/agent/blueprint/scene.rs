@@ -5,6 +5,32 @@ use std::collections::HashSet;
 
 pub(super) const RULES: &str = include_str!("scene.txt");
 
+pub(super) const MOTION: &str = r#"For physical processes show the working internals. Prefer a full cutaway when applicable. A cutaway fills the scene alone: [["section","cooling","all"]] for vapor compression (or replace all with compressor, condenser, valve, evaporator), [["section","engine","all"]] for port injection (or intake, compression, power, exhaust). For other systems trace material or energy through drawn parts with ["flow","air",[[x,y],[x2,y2],...]] (air, fuel, heat, liquid, vapor or current, 2–24 points inside 600×320). Follow the same device through the stages. Each note names what moves and why."#;
+
+pub(super) fn supported(scene: &Value, motion: bool) -> bool {
+    valid(scene)
+        && (motion
+            || !scene
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| matches!(row[0].as_str(), Some("section" | "flow" | "rig"))))
+}
+
+fn route(v: &Value) -> bool {
+    v.as_array().is_some_and(|points| {
+        (2..=24).contains(&points.len())
+            && points.iter().all(|p| {
+                p.as_array().is_some_and(|xy| {
+                    xy.len() == 2 && range(&xy[0], 0., 600.) && range(&xy[1], 0., 320.)
+                })
+            })
+            && points.iter().any(|p| {
+                p[0].as_f64() != points[0][0].as_f64() || p[1].as_f64() != points[0][1].as_f64()
+            })
+    })
+}
+
 fn range(v: &Value, low: f64, high: f64) -> bool {
     v.as_f64().is_some_and(|n| (low..=high).contains(&n))
 }
@@ -54,6 +80,7 @@ pub(super) fn valid(scene: &Value) -> bool {
     }
     let mut names = HashSet::new();
     let mut count = 0;
+    let mut parts = 0;
     for row in rows {
         let Some(v) = row.as_array() else {
             return false;
@@ -63,6 +90,40 @@ pub(super) fn valid(scene: &Value) -> bool {
             continue;
         }
         match row[0].as_str() {
+            Some("rig") => {
+                let Some(n) = super::rig::parts(row) else {
+                    return false;
+                };
+                parts += n;
+                if parts > 12 {
+                    return false;
+                }
+                count += n;
+            }
+            Some("section") => {
+                return rows.len() == 1
+                    && v.len() == 3
+                    && matches!(
+                        (row[1].as_str(), row[2].as_str()),
+                        (
+                            Some("engine"),
+                            Some("all" | "intake" | "compression" | "power" | "exhaust")
+                        ) | (
+                            Some("cooling"),
+                            Some("all" | "compressor" | "condenser" | "valve" | "evaporator")
+                        )
+                    );
+            }
+            Some("flow")
+                if v.len() == 3
+                    && matches!(
+                        row[1].as_str(),
+                        Some("air" | "fuel" | "heat" | "liquid" | "vapor" | "current")
+                    )
+                    && route(&row[2]) =>
+            {
+                count += 1
+            }
             Some("gear" | "mesh") => {
                 if !text(&row[1], 24) {
                     return false;
@@ -106,4 +167,27 @@ pub(super) fn valid(scene: &Value) -> bool {
         }
     }
     count <= 64
+}
+
+#[test]
+fn bounded_motion_is_negotiated_and_sections_own_their_plane() {
+    use serde_json::json;
+    for scene in [
+        json!([["section", "engine", "intake"]]),
+        json!([["section", "cooling", "evaporator"]]),
+        json!([["flow", "liquid", [[0, 20], [50, 60], [600, 320]]]]),
+    ] {
+        assert!(supported(&scene, true));
+        assert!(!supported(&scene, false));
+    }
+    for scene in [
+        json!([["section", "engine", "valve"]]),
+        json!([["section", "cooling", "all"], ["circle", 2, 3, 4]]),
+        json!([["flow", "air", [[50, 2], [50, 2]]]]),
+        json!([["flow", "heat", [[0, 0], [700, 0]]]]),
+        json!([["flow", "current", [[0, 0]]]]),
+        json!([["flow", "svg", [[0, 0], [600, 0]]]]),
+    ] {
+        assert!(!valid(&scene));
+    }
 }

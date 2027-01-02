@@ -1145,6 +1145,148 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_plain_concept_request_gets_a_working_example_in_chat_and_tutor() {
+        let scene = json!([
+            ["circle", 200, 150, 50],
+            ["text", 200, 80, "Wheel"],
+            ["spin", 200, 150, 180, [["line", 200, 150, 245, 150]]]
+        ]);
+        let answer = |tutor: bool, scene: Option<Value>| {
+            let mut step = json!({"label":"A bicycle wheel","note":"The rim travels farther than the hub for the same turn."});
+            if let Some(s) = scene {
+                step["scene"] = s;
+            }
+            let plan = if tutor {
+                json!({"steps":[step]})
+            } else {
+                step["kind"] = json!("add");
+                step["id"] = json!("wheel");
+                json!({"operations":[step],"reply":"Watch the wheel."})
+            };
+            json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":plan.to_string()}}]})
+        };
+        for (tutor, first_visual, request, n) in [
+            (false, false, "Explain angular velocity", 2),
+            (true, false, "Teach me angular velocity", 2),
+            (true, true, "What is angular velocity?", 1),
+            (false, true, "How does rotation work?", 1),
+            (true, false, "Explain rotation in plain text", 1),
+            (false, false, "Explain rotation, no diagrams", 1),
+        ] {
+            let (agent, model, server) = mock_model([
+                answer(tutor, first_visual.then(|| scene.clone())),
+                answer(tutor, Some(scene.clone())),
+            ])
+            .await;
+            let context=serde_json::from_value(json!({
+                "token":Uuid::from_u128(19),"total":0,"revision":0,"title":"Untitled sheet",
+                "selected":null,"steps":[],"links":[],"tutor":tutor,"word_sync":tutor,"scene_v1":true
+            })).unwrap();
+            let response = agent.blueprint_reply(request, context).await.unwrap();
+            let op = &response["blueprint"]["operations"][0];
+            if n == 2 || first_visual {
+                assert_eq!(op["scene"], scene);
+            } else {
+                assert!(op.get("scene").is_none());
+            }
+            let requests = &model.lock().unwrap().requests;
+            assert_eq!(requests.len(), n);
+            assert!(
+                requests[0]["messages"][0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("real object")
+            );
+            assert!(requests.iter().all(|r| r.get("tools").is_none()));
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn concept_teaching_repairs_static_arrows_with_a_cutaway_only_on_supported_clients() {
+        let motion = json!([["section", "cooling", "compressor"]]);
+        let arrows = json!([
+            ["box", 40, 80, 60, 80],
+            ["arrow", 100, 120, 260, 120],
+            ["text", 180, 95, "Heat"]
+        ]);
+        for tutor in [false, true] {
+            for enabled in [false, true] {
+                let reply = |scene: &Value| {
+                    let mut op = json!({"label":"Compressor","scene":scene,"note":"The rising piston compresses the vapor."});
+                    let plan = if tutor {
+                        json!({"steps":[op]})
+                    } else {
+                        op["kind"] = json!("add");
+                        op["id"] = json!("c");
+                        json!({"reply":"Inside the refrigerator","operations":[op]})
+                    };
+                    json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":plan.to_string()}}]})
+                };
+                let (agent, model, server) = mock_model([reply(&arrows), reply(&motion)]).await;
+                let context=serde_json::from_value(json!({"token":Uuid::new_v4(),"total":0,"revision":1,"title":"Blank","selected":null,"steps":[],"links":[],"scene_v1":true,"motion_v1":enabled,"tutor":tutor,"word_sync":tutor})).unwrap();
+                let result = agent
+                    .blueprint_reply("Explain thermodynamics", context)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    &result["blueprint"]["operations"][0]["scene"],
+                    if enabled { &motion } else { &arrows }
+                );
+                let requests = &model.lock().unwrap().requests;
+                assert_eq!(requests.len(), if enabled { 2 } else { 1 });
+                assert_eq!(
+                    requests[0]["messages"][0]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("cutaway"),
+                    enabled
+                );
+                server.abort();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn blueprint_visual_retries_are_atomic_and_preserve_a_valid_fallback() {
+        let draw = json!({"kind":"edit","id":"a","label":"Flow","note":"Heat crosses the wall.","scene":[["box",40,80,60,80],["arrow",100,120,260,120],["text",180,95,"Heat"]]});
+        let sketch =
+            json!({"kind":"add","id":"b","label":"Flow","sketch":[[[10.0,10.0],[40.0,20.0]]]});
+        let response = |ops: Value| {
+            json!({"choices":[{
+                "finish_reason":"stop","message":{"role":"assistant","content":json!({"reply":"Energy transfer","operations":ops}).to_string()}
+            }]})
+        };
+        for (first, second, expected) in [
+            (json!([sketch, sketch]), json!([sketch]), json!([sketch])),
+            (json!([sketch]), json!([draw]), json!([draw])),
+            (json!([]), json!([draw]), json!([draw])),
+            (json!([sketch]), json!([]), json!([sketch])),
+        ] {
+            let (agent, model, server) = mock_model([response(first), response(second)]).await;
+            let context = serde_json::from_value(json!({
+                "token":Uuid::from_u128(28),"total":1,"revision":1,"title":"Energy","scene_v1":true,
+                "selected":"a","steps":[{"id":"a","label":"Energy"}],"links":[]
+            }))
+            .unwrap();
+            let answer = agent
+                .blueprint_reply("can u visualize this pls", context)
+                .await
+                .unwrap();
+            assert_eq!(answer["blueprint"]["operations"], expected);
+            let requests = &model.lock().unwrap().requests;
+            assert_eq!(requests.len(), 2);
+            assert!(
+                requests[1]["messages"][1]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("correction")
+            );
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
     async fn blueprint_keeps_the_client_token_and_never_offers_tools() {
         let operation = json!({"kind":"sheet","topic":"integrals","count":2048});
         let plan = json!({"reply":"Here are the worked integrals.","operations":[operation]});

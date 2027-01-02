@@ -28,6 +28,7 @@ pub use policy::Grant;
 use policy::{Operation, TopologyEdge};
 
 pub struct StorageHost {
+    blueprint_objects: Option<std::sync::Arc<dyn object_store::ObjectStore>>,
     pub(crate) admin: DatabaseConnection,
     runtime: DatabaseConnection,
     pub(crate) activity: activity::ActivityBus,
@@ -108,6 +109,7 @@ impl StorageHost {
             admin,
             runtime,
             activity: activity::ActivityBus::default(),
+            blueprint_objects: None,
         })
     }
 

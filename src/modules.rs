@@ -104,6 +104,7 @@ static CATALOG: LazyLock<Vec<ModuleSpec>> = LazyLock::new(|| {
         crate::meetings::spec(),
         crate::tasks::spec(),
         crate::kram::spec(),
+        crate::connections::blueprints::spec(),
         crate::home::spec(),
     ];
     specs.extend(Provider::ALL.map(Provider::module_spec));
@@ -201,6 +202,7 @@ pub fn module_catalog(
                 spec.id.as_str(),
                 crate::tasks::MODULE
                     | crate::kram::MODULE
+                    | crate::connections::blueprints::MODULE
                     | crate::home::MODULE
                     | crate::connections::fold::MODULE
             ) {

@@ -31,6 +31,8 @@ vox-shared = { git = "https://github.com/vox-suite/vox-shared.git", rev = "6f9d4
 jsonschema = { version = "0.57.0", default-features = false }
 aws-lc-rs = "1.20"
 zeroize = "1.9"
+flate2 = "1.1"
+object_store = { version = "0.14.3", default-features = false, features = ["aws"] }
 
 [dev-dependencies]
 tokio-tungstenite = "0.29"
