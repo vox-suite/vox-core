@@ -94,7 +94,7 @@ pub fn spec() -> ModuleSpec {
         resource: INDEX.into(),
         read: true,
         write: true,
-        delete: false,
+        delete: true,
         purpose: "Maintain the account's Blueprint index",
     });
     spec.functions = &FUNCTIONS;
@@ -392,6 +392,23 @@ impl ConnectionService {
         let (scope, _) = self.storage.blueprint_scope::<Open>(tenant).await?;
         let sheets = scope.blueprint_headers().await?;
         Ok(json!({"sheets":sheets}))
+    }
+    pub async fn delete_sheet(&self, tenant: Uuid, id: Uuid, revision: i64) -> Result<Value> {
+        if revision < 1 {
+            return Err(invalid());
+        }
+        let (scope, _) = self.storage.blueprint_scope::<Save>(tenant).await?;
+        scope
+            .delete(
+                INDEX,
+                id,
+                vox_connections::Delete {
+                    operation_id: Uuid::new_v4(),
+                    expected_revision: revision,
+                },
+            )
+            .await?;
+        Ok(json!({"deleted":id}))
     }
     pub async fn open_sheet(&self, tenant: Uuid, id: Uuid) -> Result<Value> {
         let (scope, objects) = self.storage.blueprint_scope::<Open>(tenant).await?;

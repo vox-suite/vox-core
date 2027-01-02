@@ -42,7 +42,7 @@ impl ScopedStorage {
         let mut query = store.select();
         query
             .clear_selects()
-            .columns(["id", "f_title", "updated_at"].map(Alias::new))
+            .columns(["id", "f_title", "updated_at", "revision"].map(Alias::new))
             .and_where(Expr::col(Alias::new("deleted_at")).is_null())
             .order_by(Alias::new("updated_at"), Order::Desc);
         let rows = store
@@ -56,6 +56,7 @@ impl ScopedStorage {
                 Ok(serde_json::json!({
                     "id":column::<Uuid>(row,"id")?,
                     "title":column::<String>(row,"f_title")?,
+                    "revision":column::<i64>(row,"revision")?,
                     "updated":column::<DateTime<Utc>>(row,"updated_at")?
                 }))
             })
@@ -347,6 +348,14 @@ impl ResourceTransaction<'_> {
                 Expr::cust("statement_timestamp()"),
             );
             if delete {
+                // Keep the revision tombstone, discard the private inline content.
+                if self.scope.module == crate::connections::blueprints::MODULE
+                    && self.resource.resource.name == "sheets"
+                {
+                    query
+                        .value(Alias::new("f_snapshot"), "")
+                        .value(Alias::new("f_title"), "");
+                }
                 query.value(
                     Alias::new("deleted_at"),
                     Expr::cust("statement_timestamp()"),

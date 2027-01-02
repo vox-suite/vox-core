@@ -71,6 +71,14 @@ def verify(core, bridge, test_fixtures):
         doc["messages"].append({"from": "user", "text": "Stale edit"})
         save_sheet(409, **saved)
         assert json.loads(request(path, headers=user))["document"]["messages"][-1]["text"] == "Continue on this phone"
+        request(f"{path}?revision={saved['revision']}", 409, method="DELETE", headers=user)
+        remove = f"{path}?revision={updated['revision']}"
+        request(remove, 404, method="DELETE", headers=other_user)
+        assert json.loads(request(sheets, headers=user))["sheets"][0]["revision"] == updated["revision"]
+        assert json.loads(request(remove, method="DELETE", headers=user))["deleted"] == saved["id"]
+        request(path, 404, headers=user)
+        save_sheet(404, **updated)
+        assert json.loads(request(sheets, headers=user))["sheets"] == []
         desktop = f"{core}/v1/me/desktop-voice/sessions"
         redeem = f"{core}/internal/voice/desktop"
         request(desktop, 401, method="POST")

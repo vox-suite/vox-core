@@ -919,6 +919,18 @@ async fn open_sheet(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     Ok(Json(s.service.open_sheet(t, id).await?))
 }
+#[derive(Deserialize)]
+struct DeleteSheet {
+    revision: i64,
+}
+async fn delete_sheet(
+    State(s): State<AppState>,
+    Tenant(t): Tenant,
+    Path(id): Path<Uuid>,
+    Query(q): Query<DeleteSheet>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    Ok(Json(s.service.delete_sheet(t, id, q.revision).await?))
+}
 async fn save_sheet(
     State(s): State<AppState>,
     Tenant(t): Tenant,
@@ -1380,7 +1392,10 @@ fn app(state: AppState) -> Router {
                     vox_core::connections::blueprints::MAX_BYTES,
                 )),
         )
-        .route("/v1/connector-accounts/blueprints/{id}", get(open_sheet))
+        .route(
+            "/v1/connector-accounts/blueprints/{id}",
+            get(open_sheet).delete(delete_sheet),
+        )
         .route(
             "/internal/voice/reply",
             post(voice_reply).layer(DefaultBodyLimit::max(256 * 1024)),
