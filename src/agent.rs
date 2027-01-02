@@ -293,7 +293,7 @@ impl Agent {
             ));
             voice_stream::while_connected(
                 tx,
-                self.completion(&messages, &tools, 1024, false, Some(tx)),
+                voice_stream::plan(self, &messages, &tools, tx),
             )
             .await?
         } else {
@@ -815,7 +815,7 @@ Debrief schema:
         tools: &[Value],
         max_tokens: u16,
         json_output: bool,
-        deltas: Option<&tokio::sync::mpsc::Sender<Value>>,
+        deltas: Option<(&tokio::sync::mpsc::Sender<Value>, &mut bool)>,
     ) -> Result<Completion, AgentError> {
         let model_rule = Rule::service("orchestrator", "model").ok_or(AgentError::Denied)?;
         authorize_dispatch(&model_rule)?;
@@ -860,14 +860,14 @@ Debrief schema:
             .await
             .and_then(reqwest::Response::error_for_status)
             .map_err(|_| AgentError::Upstream)?;
-        if let Some(tx) = deltas
+        if let Some((tx, emitted)) = deltas
             && response
                 .headers()
                 .get("content-type")
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|s| s.starts_with("text/event-stream"))
         {
-            return voice_stream::read(response, tx).await;
+            return voice_stream::read(response, tx, emitted).await;
         }
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|_| AgentError::Upstream)? {

@@ -18,6 +18,58 @@ pub(super) async fn while_connected<T>(
     }
 }
 
+// Recover a malformed tool stream with a single structured completion, while
+// still inside while_connected and before dispatching any tool. Never replay
+// text once the caller could have heard any of it.
+pub(super) async fn plan(
+    agent: &super::Agent,
+    messages: &[Value],
+    tools: &[Value],
+    tx: &Sender<Value>,
+) -> Result<Completion, AgentError> {
+    let mut emitted = false;
+    let result = agent
+        .completion(messages, tools, 1024, false, Some((tx, &mut emitted)))
+        .await;
+    if emitted || tools.is_empty() || tx.is_closed() {
+        return result;
+    }
+    let incomplete = match &result {
+        Err(AgentError::Upstream) => true,
+        Ok(c) => match c.choices.as_slice() {
+            [choice] if choice.finish_reason == "tool_calls" => {
+                match choice.message.tool_calls.as_slice() {
+                    [call] => {
+                        call.id.is_empty()
+                            || call.kind != "function"
+                            || call.function.name.is_empty()
+                            || serde_json::from_str::<Value>(&call.function.arguments).is_err()
+                    }
+                    _ => true,
+                }
+            }
+            [choice] => {
+                choice.finish_reason == "stop"
+                    && (choice
+                        .message
+                        .content
+                        .as_deref()
+                        .unwrap_or_default()
+                        .trim()
+                        .is_empty()
+                        || !choice.message.tool_calls.is_empty())
+            }
+            _ => true,
+        },
+        _ => false,
+    };
+    if !incomplete {
+        return result;
+    }
+    eprintln!("voice_timing event=retry_unspoken_completion");
+    agent.complete(messages, tools, 1024, false).await
+}
+
 #[derive(Default)]
 struct Decoder {
     buffer: Vec<u8>,
@@ -96,6 +148,7 @@ impl Decoder {
 pub(super) async fn read(
     mut response: reqwest::Response,
     tx: &Sender<Value>,
+    emitted: &mut bool,
 ) -> Result<Completion, AgentError> {
     let mut state = Decoder::default();
     let mut total = 0;
@@ -108,6 +161,10 @@ pub(super) async fn read(
         while let Some(i) = state.buffer.iter().position(|&c| c == b'\n') {
             let line: Vec<_> = state.buffer.drain(..=i).collect();
             if let Some(text) = state.line(&line)? {
+                if !*emitted && text.trim().is_empty() && state.finish.is_none() {
+                    continue;
+                }
+                *emitted = true;
                 tx.send(json!({"delta":text}))
                     .await
                     .map_err(|_| AgentError::Upstream)?;
@@ -194,5 +251,51 @@ mod tests {
                 .arguments,
             "{}"
         );
+    }
+}
+
+#[cfg(test)]
+mod recovery {
+    use super::*;
+    use axum::{Json, Router, routing::post};
+    #[tokio::test]
+    async fn retries_unspoken_plans_only_and_never_dispatches() {
+        for spoken in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            let app=Router::new().route("/",post(move |Json(req):Json<Value>| async move {
+                if req["stream"]==true {
+                    let delta=if spoken {json!({"content":"Hello"})}else{json!({"tool_calls":[{"index":0}]})};
+                    ([( "content-type","text/event-stream")],format!("data: {}\n",json!({"choices":[{"delta":delta}]})))
+                }else{
+                    let call=json!({"id":"call","type":"function","function":{"name":"show_workspace","arguments":"{}"}});
+                    ([("content-type","application/json")],json!({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[call]}}]}).to_string())
+                }
+            }));
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let agent =
+                super::super::Agent::new("test-model".into(), "test-key".into(), url).unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+            let result = plan(
+                &agent,
+                &[],
+                &[super::super::workspace::schema(None, true)],
+                &tx,
+            )
+            .await;
+            if spoken {
+                assert!(result.is_err());
+                assert_eq!(rx.try_recv().unwrap()["delta"], "Hello");
+            } else {
+                assert_eq!(
+                    result.unwrap().choices[0].message.tool_calls[0]
+                        .function
+                        .name,
+                    "show_workspace"
+                );
+                assert!(rx.try_recv().is_err());
+            }
+            server.abort();
+        }
     }
 }
