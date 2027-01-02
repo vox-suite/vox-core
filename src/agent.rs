@@ -1245,6 +1245,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalid_art_can_recover_a_single_written_lesson() {
+        let result = |step: Value| {
+            let lesson = json!({"steps":[step],"exercises":["extra"]});
+            json!({"choices":[{"finish_reason":"stop","message":{"content":lesson.to_string()}}]})
+        };
+        let bad = result(json!({"label":"Area","note":"Area","scene":[["unsupported"]]}));
+        let good = result(json!({"label":"Area","note":"Add the strips.","math":"x^2"}));
+        let (agent, model, server) = mock_model([bad.clone(), bad, good]).await;
+        let context = serde_json::from_value(json!({
+            "token":Uuid::from_u128(29),"total":0,"revision":0,"title":"Area",
+            "steps":[],"links":[],"tutor":true,"word_sync":true,"scene_v1":true
+        })).unwrap();
+        let reply = agent.blueprint_reply("Teach me one simple integral", context).await.unwrap();
+        assert_eq!(reply["blueprint"]["operations"][0]["math"], "x^2");
+        assert_eq!(reply["blueprint"]["exercises"], json!([]));
+        assert_eq!(model.lock().unwrap().requests.len(), 3);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn a_plain_concept_request_gets_a_working_example_in_chat_and_tutor() {
         let scene = json!([
             ["circle", 200, 150, 50],

@@ -27,7 +27,7 @@ pub(super) fn schema(active: Option<&str>, drawing: bool) -> Value {
     json!({"type":"function","function":{"name":NAME,"description":description,
         "parameters":{"type":"object","properties":{
             "page":{"type":"string","enum":pages},
-            "subject":{"type":"string","description":"Minimal topic or saved title. Omit to continue here."},
+            "subject":{"type":"string","description":"Copy the caller’s main topic or saved title verbatim, excluding exercises and format. Omit to continue here."},
             "mode":{"type":"string","enum":["auto","existing","library"],"description":"Default auto. Existing requires a saved sheet."},
             "fresh_request":{"type":"string","description":"Only to skip matching: quote the caller's explicit request for a separate new sheet."}
         },"required":["page"],"additionalProperties":false}}})
