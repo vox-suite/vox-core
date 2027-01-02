@@ -29,6 +29,8 @@ mod activity_socket;
 #[cfg(test)]
 #[path = "connector-api/activity_test.rs"]
 mod activity_test;
+#[path = "connector-api/blueprint_views.rs"]
+mod blueprint_views;
 #[path = "connector-api/home.rs"]
 mod home;
 #[cfg(test)]
@@ -1139,6 +1141,7 @@ async fn oauth_start(
 #[derive(Deserialize)]
 struct Callback {
     state: String,
+    scope: Option<String>,
     code: Option<String>,
 }
 
@@ -1194,7 +1197,12 @@ async fn oauth_callback(state: AppState, query: Callback, google: bool) -> Respo
     let provider = if google { "Google" } else { "Spotify" };
     let result = state
         .service
-        .oauth_callback(google, &query.state, query.code.as_deref())
+        .oauth_callback(
+            google,
+            &query.state,
+            query.code.as_deref(),
+            query.scope.as_deref(),
+        )
         .await;
     callback_response(provider, result)
 }
@@ -1495,6 +1503,22 @@ fn app(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(
                     vox_core::connections::blueprints::MAX_BYTES,
                 )),
+        )
+        .route(
+            "/v1/connector-accounts/blueprints/calendar",
+            post(blueprint_views::calendar).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/v1/connector-accounts/blueprints/memory",
+            post(blueprint_views::memory).layer(DefaultBodyLimit::max(8192)),
+        )
+        .route(
+            "/v1/connector-accounts/blueprints/briefing",
+            post(blueprint_views::read).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/v1/connector-accounts/blueprints/task",
+            post(blueprint_views::task).layer(DefaultBodyLimit::max(4096)),
         )
         .route(
             "/v1/connector-accounts/blueprints/{id}",

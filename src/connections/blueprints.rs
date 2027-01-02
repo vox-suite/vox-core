@@ -54,34 +54,124 @@ impl ModuleFunction for Open {
         ..Save::FUNCTION
     };
 }
-static FUNCTIONS: [RegisteredFunction; 2] = [
+struct Briefing;
+impl ModuleFunction for Briefing {
+    const MODULE: &'static str = MODULE;
+    const FUNCTION: ConnectorFunction = ConnectorFunction {
+        id: "briefing",
+        label: "Blueprint views",
+        purpose: "Show a private view through authorized module readers",
+        input_schema: "blueprint.briefing.v1",
+        output_schema: "blueprint.items.v1",
+        ..Open::FUNCTION
+    };
+}
+struct TaskAction;
+impl ModuleFunction for TaskAction {
+    const MODULE: &'static str = MODULE;
+    const FUNCTION: ConnectorFunction = ConnectorFunction {
+        id: "reviewed_task",
+        label: "Blueprint task",
+        purpose: "Create or complete a reviewed task through Tasks",
+        input_schema: "blueprint.task.v1",
+        output_schema: "blueprint.task_receipt.v1",
+        ..Save::FUNCTION
+    };
+}
+struct CalendarAction;
+impl ModuleFunction for CalendarAction {
+    const MODULE: &'static str = MODULE;
+    const FUNCTION: ConnectorFunction = ConnectorFunction {
+        id: "reviewed_calendar_event",
+        label: "Review calendar change",
+        purpose: "Schedule or move a personal Google Calendar event after separate account authorization and review",
+        input_schema: "blueprint.calendar.v1",
+        output_schema: "blueprint.calendar_receipt.v1",
+        ..Save::FUNCTION
+    };
+}
+struct ReviewMemory;
+impl ModuleFunction for ReviewMemory {
+    const MODULE: &'static str = MODULE;
+    const FUNCTION: ConnectorFunction = ConnectorFunction {
+        id: "review_memory",
+        label: "Review saved context",
+        purpose: "Preview matching personal memory before adding it to a Blueprint question",
+        input_schema: "blueprint.memory.v1",
+        output_schema: "blueprint.context.v1",
+        ..Open::FUNCTION
+    };
+}
+static FUNCTIONS: [RegisteredFunction; 6] = [
+    RegisteredFunction::new(&ReviewMemory),
+    RegisteredFunction::new(&CalendarAction),
+    RegisteredFunction::new(&Briefing),
+    RegisteredFunction::new(&TaskAction),
     RegisteredFunction::new(&Save),
     RegisteredFunction::new(&Open),
 ];
 pub fn spec() -> ModuleSpec {
-    let fields = ["title", "snapshot"]
-        .into_iter()
-        .map(|key| {
-            (
-                key.to_string(),
-                Field {
-                    kind: FieldType::Text,
-                    required: true,
-                    nullable: false,
-                    meaning: None,
-                    choices: vec![],
-                    fields: None,
-                    items: None,
-                },
-            )
-        })
-        .collect();
+    let field = |kind| Field {
+        kind,
+        required: true,
+        nullable: false,
+        meaning: None,
+        choices: vec![],
+        fields: None,
+        items: None,
+    };
+    let reference = Field {
+        fields: Some(
+            [
+                ("version".into(), field(FieldType::Text)),
+                ("id".into(), field(FieldType::Id)),
+                ("title".into(), field(FieldType::Text)),
+            ]
+            .into_iter()
+            .collect(),
+        ),
+        ..field(FieldType::Object)
+    };
+    let fields = [
+        ("title".into(), field(FieldType::Text)),
+        ("snapshot".into(), field(FieldType::Text)),
+        (
+            "view".into(),
+            Field {
+                required: false,
+                nullable: true,
+                fields: Some(
+                    [
+                        ("source".into(), field(FieldType::Text)),
+                        ("layout".into(), field(FieldType::Text)),
+                        ("detail".into(), field(FieldType::Text)),
+                        ("project".into(), field(FieldType::Text)),
+                        ("live".into(), field(FieldType::Boolean)),
+                    ]
+                    .into_iter()
+                    .collect(),
+                ),
+                ..field(FieldType::Object)
+            },
+        ),
+        (
+            "sources".into(),
+            Field {
+                required: false,
+                nullable: true,
+                items: Some(Box::new(reference)),
+                ..field(FieldType::List)
+            },
+        ),
+    ]
+    .into_iter()
+    .collect();
     let mut spec = ModuleSpec::new(
         Manifest {
             module: MODULE.into(),
             resources: vec![Resource {
                 name: INDEX.into(),
-                version: 1,
+                version: 3,
                 provider_keys: false,
                 fields,
             }],
@@ -105,14 +195,27 @@ pub(crate) enum Snapshots {
     Bucket(Arc<dyn ObjectStore>),
 }
 impl StorageHost {
+    async fn provision_blueprints(&self) -> Result<()> {
+        // The provisioner accepts additive upgrades one version at a time.
+        if crate::provisioning::registered(&self.admin, MODULE, INDEX)
+            .await?
+            .is_some_and(|current| current.resource.version == 1)
+        {
+            let mut v2 = spec().manifest();
+            v2.resources[0].version = 2;
+            v2.resources[0].fields.remove("view");
+            self.provision(&v2).await?;
+        }
+        self.provision(&spec().manifest()).await
+    }
     pub async fn enable_database_blueprints(&mut self) -> Result<()> {
-        self.provision(&spec().manifest()).await?;
+        self.provision_blueprints().await?;
         self.blueprint_objects = Some(Snapshots::Postgres);
         Ok(())
     }
 
     pub async fn enable_blueprints(&mut self, objects: Arc<dyn ObjectStore>) -> Result<()> {
-        self.provision(&spec().manifest()).await?;
+        self.provision_blueprints().await?;
         self.blueprint_objects = Some(Snapshots::Bucket(objects));
         Ok(())
     }
@@ -169,6 +272,75 @@ pub struct SaveSheet {
     id: Option<Uuid>,
     revision: i64,
     document: Document,
+    // Omitted by older clients. Explicit [] removes all links.
+    sources: Option<Vec<Source>>,
+    view: Option<SheetView>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SheetView {
+    source: String,
+    layout: String,
+    detail: String,
+    project: String,
+    live: bool,
+}
+
+impl SheetView {
+    fn encode(self) -> Result<Value> {
+        if !matches!(
+            self.source.as_str(),
+            "sheet"
+                | "tasks"
+                | "meetings"
+                | "timeline"
+                | "google_calendar"
+                | "github"
+                | "devrev"
+                | "finance"
+                | "connections"
+        ) || !matches!(
+            self.layout.as_str(),
+            "map" | "dependencies" | "bars" | "line" | "timeline" | "table"
+        ) || !matches!(self.detail.as_str(), "concise" | "standard" | "detailed")
+            || self.project.encode_utf16().count() > 64
+            || self.project.chars().any(char::is_control)
+            || (self.live && matches!(self.source.as_str(), "finance" | "sheet"))
+        {
+            return Err(invalid());
+        }
+        Ok(json!(self))
+    }
+}
+
+// Task references confer no read privileges. Only Tasks computes versions.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Source {
+    version: String,
+    id: Uuid,
+    title: String,
+}
+fn source_data(sources: Option<Vec<Source>>) -> Result<Option<Value>> {
+    let Some(rows) = sources else { return Ok(None) };
+    if rows.len() > 16
+        || rows.iter().enumerate().any(|(i, row)| {
+            row.id.is_nil()
+                || row.version.len() != 64
+                || !row
+                    .version
+                    .bytes()
+                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+                || row.title.trim().is_empty()
+                || row.title.encode_utf16().count() > 200
+                || row.title.contains('\0')
+                || rows[..i].iter().any(|prev| prev.id == row.id)
+        })
+    {
+        return Err(invalid());
+    }
+    Ok(Some(json!(rows)))
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -388,6 +560,27 @@ impl ConnectionService {
     pub fn blueprints_enabled(&self) -> bool {
         self.storage.blueprint_objects.is_some()
     }
+    pub async fn check_blueprint_access(&self, tenant: Uuid) -> Result<()> {
+        let (scope, _) = self.storage.blueprint_scope::<Briefing>(tenant).await?;
+        scope.check_blueprint_read().await?;
+        Ok(())
+    }
+    pub(super) async fn check_memory_review(&self, tenant: Uuid) -> Result<()> {
+        let (scope, _) = self.storage.blueprint_scope::<ReviewMemory>(tenant).await?;
+        scope.check_blueprint_read().await
+    }
+    pub(super) async fn check_calendar_action(&self, tenant: Uuid) -> Result<()> {
+        let (scope, _) = self
+            .storage
+            .blueprint_scope::<CalendarAction>(tenant)
+            .await?;
+        scope.check_blueprint_read().await
+    }
+    pub async fn check_blueprint_task_access(&self, tenant: Uuid) -> Result<()> {
+        let (scope, _) = self.storage.blueprint_scope::<TaskAction>(tenant).await?;
+        scope.check_blueprint_read().await?;
+        Ok(())
+    }
     pub async fn saved_sheets(&self, tenant: Uuid) -> Result<Value> {
         let (scope, _) = self.storage.blueprint_scope::<Open>(tenant).await?;
         let sheets = scope.blueprint_headers().await?;
@@ -421,7 +614,9 @@ impl ConnectionService {
             .await?;
         // Older clients strictly validate the document keys.
         let resume = doc.resume.take();
-        Ok(json!({"id":id,"revision":r.receipt.revision,"document":doc,"resume":resume}))
+        Ok(
+            json!({"id":id,"revision":r.receipt.revision,"document":doc,"resume":resume,"sources":r.data.get("sources"),"view":r.data.get("view")}),
+        )
     }
     pub async fn save_sheet(&self, tenant: Uuid, input: SaveSheet) -> Result<Value> {
         let (scope, objects) = self.storage.blueprint_scope::<Save>(tenant).await?;
@@ -430,14 +625,29 @@ impl ConnectionService {
             id,
             revision,
             document,
+            sources,
+            view,
         } = input;
+        let mut view = view.map(SheetView::encode).transpose()?;
+        let mut sources = source_data(sources)?;
         let (hash, bytes) = compress(&document)?;
         if let Some(id) = id {
             let current = scope.get(INDEX, id).await?.ok_or(StorageError::NotFound)?;
             let previous = current.data["snapshot"]
                 .as_str()
                 .ok_or(StorageError::Backend)?;
-            if inline(previous).map_or(previous, |(h, _)| h) == hash {
+            let prior = current.data.get("sources").filter(|value| !value.is_null());
+            if sources.is_none() {
+                sources = prior.cloned();
+            }
+            let prior_view = current.data.get("view").filter(|v| !v.is_null());
+            if view.is_none() {
+                view = prior_view.cloned();
+            }
+            if view.as_ref() == prior_view
+                && inline(previous).map_or(previous, |(h, _)| h) == hash
+                && sources.as_ref() == prior
+            {
                 return Ok(json!({"id":id,"revision":current.receipt.revision}));
             }
             if current.receipt.revision != revision {
@@ -454,6 +664,8 @@ impl ConnectionService {
         let data = [
             ("title".into(), json!(document.drawing.title)),
             ("snapshot".into(), json!(snapshot)),
+            ("sources".into(), sources.unwrap_or(Value::Null)),
+            ("view".into(), view.unwrap_or(Value::Null)),
         ]
         .into_iter()
         .collect();
@@ -466,7 +678,7 @@ impl ConnectionService {
                         Update {
                             operation_id,
                             expected_revision: revision,
-                            schema_version: 1,
+                            schema_version: 3,
                             data,
                         },
                     )
@@ -478,7 +690,7 @@ impl ConnectionService {
                         INDEX,
                         Create {
                             operation_id,
-                            schema_version: 1,
+                            schema_version: 3,
                             data,
                         },
                     )
@@ -498,6 +710,28 @@ mod tests {
             "drawing":{"title":"Practice","steps":[{"id":"q","question":true,"label":"Integrate x","x":0,"y":0}],"links":[]},
             "answers":[["q",{"answer":answer}]],"messages":[]
         })).unwrap()
+    }
+    #[test]
+    fn source_links_are_typed_bounded_and_optional() {
+        let resource = spec().manifest().resources.remove(0);
+        assert_eq!(resource.version, 3);
+        let view = |source: &str| {
+            serde_json::from_value::<SheetView>(json!({"source":source,"layout":"map","detail":"standard","project":"Release","live":true})).unwrap().encode()
+        };
+        assert!(view("finance").is_err());
+        assert!(view("email").is_err());
+        assert!(view("tasks").is_ok());
+        let link = json!({"version":"a".repeat(64),"id":Uuid::new_v4(),"title":"Review"});
+        let parse = |v| serde_json::from_value::<Option<Vec<Source>>>(v);
+        assert!(parse(json!([{"kind":"chat","id":Uuid::new_v4(),"title":"Private"}])).is_err());
+        assert!(parse(json!([{"kind":"task","id":"bad","title":"Private"}])).is_err());
+        assert!(source_data(parse(json!([link, link])).unwrap()).is_err());
+        assert!(source_data(None).unwrap().is_none());
+        assert_eq!(source_data(Some(vec![])).unwrap(), Some(json!([])));
+        let data =
+            serde_json::from_value(json!({"title":"Sheet","snapshot":"content","sources":[link]}))
+                .unwrap();
+        assert_eq!(resource.normalize(data).unwrap()["sources"], json!([link]));
     }
     #[tokio::test]
     async fn gzip_roundtrip_and_answer_lock() {
@@ -557,6 +791,17 @@ mod tests {
         )
         .await
         .unwrap();
+        if crate::provisioning::registered(&storage.admin, MODULE, INDEX)
+            .await
+            .unwrap()
+            .is_none()
+        {
+            let mut old = spec().manifest();
+            old.resources[0].version = 1;
+            old.resources[0].fields.remove("sources");
+            old.resources[0].fields.remove("view");
+            storage.provision(&old).await.unwrap();
+        }
         match env::var("VOX_TEST_S3_ENDPOINT") {
             Ok(endpoint) => {
                 assert!(endpoint.starts_with("http://127.0.0.1:"));
@@ -588,6 +833,18 @@ mod tests {
             id: None,
             revision: 0,
             document: doc("x² + C"),
+            view: Some(SheetView {
+                source: "tasks".into(),
+                layout: "bars".into(),
+                detail: "concise".into(),
+                project: "Study".into(),
+                live: true,
+            }),
+            sources: Some(vec![Source {
+                version: "a".repeat(64),
+                id: create,
+                title: "Practice".into(),
+            }]),
         };
         let receipt = service.save_sheet(owner, initial()).await.unwrap();
         assert_eq!(receipt, service.save_sheet(owner, initial()).await.unwrap());
@@ -601,11 +858,17 @@ mod tests {
             service.saved_sheets(owner).await.unwrap()["sheets"][0]["title"],
             "Practice"
         );
+        assert_eq!(
+            service.saved_sheets(owner).await.unwrap()["sheets"][0]["view"]["project"],
+            "Study"
+        );
         let update = |answer: &str| SaveSheet {
             operation_id: Uuid::new_v4(),
             id: Some(id),
             revision: receipt["revision"].as_i64().unwrap(),
             document: doc(answer),
+            view: None,
+            sources: None,
         };
         assert!(matches!(
             service.save_sheet(owner, update("changed")).await,
@@ -624,9 +887,32 @@ mod tests {
             Err(StorageError::Conflict)
         ));
         let saved = service.open_sheet(owner, id).await.unwrap();
+        assert_eq!(saved["sources"][0]["id"], json!(create));
+        assert_eq!(saved["view"]["project"], "Study");
+        assert_eq!(saved["view"]["live"], true);
+        assert!(saved["document"].get("view").is_none());
+        assert_eq!(
+            service.saved_sheets(owner).await.unwrap()["sheets"][0]["sources"],
+            saved["sources"]
+        );
         assert_eq!(
             saved["document"]["answers"][0][1]["review"]["correct"],
             false
         );
+        let mut unlink = update("x² + C");
+        unlink.revision = saved["revision"].as_i64().unwrap();
+        unlink.document = serde_json::from_value(saved["document"].clone()).unwrap();
+        unlink.sources = Some(vec![]);
+        let receipt = service.save_sheet(owner, unlink).await.unwrap();
+        assert_ne!(receipt["revision"], saved["revision"]);
+        assert_eq!(
+            service.open_sheet(owner, id).await.unwrap()["sources"],
+            json!([])
+        );
+        service
+            .delete_sheet(owner, id, receipt["revision"].as_i64().unwrap())
+            .await
+            .unwrap();
+        assert!(service.open_sheet(owner, id).await.is_err());
     }
 }

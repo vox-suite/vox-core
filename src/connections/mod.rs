@@ -1,6 +1,7 @@
 pub mod actions;
-pub mod blueprints;
 pub mod agent_identity;
+pub mod blueprint_connectors;
+pub mod blueprints;
 mod contract;
 mod credentials;
 mod daily;
@@ -177,6 +178,8 @@ impl ConnectedAccount {
 
 #[derive(Serialize, Deserialize)]
 struct Credentials {
+    #[serde(default)]
+    calendar_write: bool,
     access_token: String,
     refresh_token: String,
     access_expires_at: DateTime<Utc>,
@@ -194,6 +197,7 @@ impl Credentials {
                 .ok_or(ProviderError::Response)
         };
         Ok(Self {
+            calendar_write: false,
             access_token: tokens.access_token,
             refresh_token: tokens.refresh_token,
             access_expires_at: expiry(tokens.expires_in)?,
@@ -429,7 +433,19 @@ impl ConnectionService {
         linked: LinkedAccount,
         oauth_setup: Option<Uuid>,
     ) -> Result<ConnectedAccount> {
-        let credentials = Credentials::from_tokens(linked.tokens)?;
+        self.save_authorized_account(tenant, provider, linked, oauth_setup, None)
+            .await
+    }
+    async fn save_authorized_account(
+        &self,
+        tenant: Uuid,
+        provider: Provider,
+        linked: LinkedAccount,
+        oauth_setup: Option<Uuid>,
+        write_instance: Option<Uuid>,
+    ) -> Result<ConnectedAccount> {
+        let mut credentials = Credentials::from_tokens(linked.tokens)?;
+        credentials.calendar_write = write_instance.is_some();
         let spec = crate::modules::spec(provider.module()).ok_or(ConnectionError::Unavailable)?;
         self.storage.provision(&spec.manifest()).await?;
 
@@ -454,6 +470,16 @@ impl ConnectionService {
             [tenant.into(), provider.module().into(), account_id.clone().into()],
         )).await.map_err(backend)?;
 
+        if let Some(expected) = write_instance {
+            if provider != Provider::GoogleCalendar
+                || !prior.as_ref().is_some_and(|r| {
+                    column::<bool>(r, "active").ok() == Some(true)
+                        && column::<Uuid>(r, "instance_id").ok() == Some(expected)
+                })
+            {
+                return Err(ProviderError::AccountMismatch.into());
+            }
+        }
         let instance = match prior.as_ref() {
             Some(row) if column::<bool>(row, "active")? => column(row, "instance_id")?,
             _ => self
@@ -506,6 +532,17 @@ impl ConnectionService {
         instance: Uuid,
         force: bool,
     ) -> Result<(ConnectedAccount, Credentials)> {
+        self.account_credentials(tenant, instance, force, false)
+            .await
+    }
+
+    async fn account_credentials(
+        &self,
+        tenant: Uuid,
+        instance: Uuid,
+        force: bool,
+        disable_calendar: bool,
+    ) -> Result<(ConnectedAccount, Credentials)> {
         // Keep refreshes serialized so a rotation cannot consume the same refresh token twice.
         let tx = self.storage.admin.begin().await.map_err(backend)?;
         let row = tx.query_one(stmt(
@@ -520,11 +557,16 @@ impl ConnectionService {
         let mut credentials: Credentials =
             self.cipher.open(&context, column(&row, "credentials")?)?;
         let now = Utc::now();
-        if matches!(
+        let refresh = matches!(
             account.provider,
             Provider::Spotify | Provider::PlayStation | Provider::GoogleCalendar | Provider::Gmail
-        ) && (force || credentials.access_expires_at <= now + TimeDelta::seconds(60))
-        {
+        ) && (force || credentials.access_expires_at <= now + TimeDelta::seconds(60));
+        if disable_calendar {
+            if account.provider != Provider::GoogleCalendar {
+                return Err(StorageError::Denied.into());
+            }
+            credentials.calendar_write = false;
+        } else if refresh {
             if credentials
                 .refresh_expires_at
                 .is_some_and(|expiry| expiry <= now)
@@ -546,7 +588,11 @@ impl ConnectionService {
                 }
                 _ => return Err(ProviderError::ReconnectRequired.into()),
             };
+            let write = credentials.calendar_write;
             credentials = Credentials::from_tokens(refreshed)?;
+            credentials.calendar_write = write;
+        }
+        if disable_calendar || refresh {
             let ciphertext = self.cipher.seal(&context, &credentials)?;
             tx.execute(stmt(
                 "UPDATE vox_connectors.accounts SET credentials = $3 WHERE tenant_id = $1 AND instance_id = $2",

@@ -1450,8 +1450,12 @@ mod tests {
         let context = serde_json::from_value(json!({
             "token":Uuid::from_u128(29),"total":0,"revision":0,"title":"Area",
             "steps":[],"links":[],"tutor":true,"word_sync":true,"scene_v1":true
-        })).unwrap();
-        let reply = agent.blueprint_reply("Teach me one simple integral", context).await.unwrap();
+        }))
+        .unwrap();
+        let reply = agent
+            .blueprint_reply("Teach me one simple integral", context)
+            .await
+            .unwrap();
         assert_eq!(reply["blueprint"]["operations"][0]["math"], "x^2");
         assert_eq!(reply["blueprint"]["exercises"], json!([]));
         assert_eq!(model.lock().unwrap().requests.len(), 3);

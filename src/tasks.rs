@@ -127,6 +127,19 @@ pub struct Task {
     pub origin: String,
     pub meeting_id: Option<Uuid>,
 }
+impl Task {
+    pub fn blueprint_version(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let content = json!([
+            self.title,
+            self.description,
+            self.state,
+            self.due,
+            self.subtasks
+        ]);
+        hex::encode(Sha256::digest(content.to_string().as_bytes()))
+    }
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Create {
@@ -397,6 +410,9 @@ impl<'a> Tasks<'a> {
         Ok(Some(saved?.receipt.source.record_id))
     }
     pub async fn create(&self, tenant: Uuid, c: Create) -> Result<()> {
+        self.create_with_id(tenant, c).await.map(|_| ())
+    }
+    pub async fn create_with_id(&self, tenant: Uuid, c: Create) -> Result<Uuid> {
         self.put(
             tenant,
             format!("manual:{}", c.request_id),
@@ -408,8 +424,8 @@ impl<'a> Tasks<'a> {
             false,
             None,
         )
-        .await
-        .map(|_| ())
+        .await?
+        .ok_or(StorageError::Conflict)
     }
     pub(crate) async fn suggest(
         &self,
@@ -444,11 +460,31 @@ impl<'a> Tasks<'a> {
             .await
     }
     pub async fn apply_change(&self, tenant: Uuid, id: Uuid, change: Change) -> Result<()> {
+        self.apply_checked(tenant, id, change, None).await
+    }
+    pub async fn apply_checked(
+        &self,
+        tenant: Uuid,
+        id: Uuid,
+        change: Change,
+        expected: Option<&str>,
+    ) -> Result<()> {
         let scope = self.scope(tenant).await?;
         let mut row = scope
             .get(RESOURCE, id)
             .await?
             .ok_or(StorageError::NotFound)?;
+        // Read after taking the revision used for the conditional write below.
+        if let Some(expected) = expected {
+            let task = Self::list_scoped(&scope)
+                .await?
+                .into_iter()
+                .find(|t| t.id == id)
+                .ok_or(StorageError::NotFound)?;
+            if task.blueprint_version() != expected {
+                return Err(StorageError::Conflict);
+            }
+        }
         if matches!(change, Change::Description(_) | Change::FillDescription(_)) {
             let mut plan = Checklist::decode(row.data.get("checklist").and_then(Value::as_str))?;
             if plan.invalidate_auto() {

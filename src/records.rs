@@ -34,6 +34,17 @@ struct Stored {
 }
 
 impl ScopedStorage {
+    pub(crate) async fn check_blueprint_read(&self) -> Result<()> {
+        if self.module != crate::connections::blueprints::MODULE {
+            return Err(StorageError::Denied);
+        }
+        self.resource("sheets", Operation::Read)
+            .await?
+            .tx
+            .commit()
+            .await
+            .map_err(backend)
+    }
     // Never select the compressed drawing or conversation for a library listing.
     pub(crate) async fn blueprint_headers(&self) -> Result<Vec<serde_json::Value>> {
         if self.module != crate::connections::blueprints::MODULE {
@@ -43,7 +54,17 @@ impl ScopedStorage {
         let mut query = store.select();
         query
             .clear_selects()
-            .columns(["id", "f_title", "updated_at", "revision"].map(Alias::new))
+            .columns(
+                [
+                    "id",
+                    "f_title",
+                    "updated_at",
+                    "revision",
+                    "f_sources",
+                    "f_view",
+                ]
+                .map(Alias::new),
+            )
             .and_where(Expr::col(Alias::new("deleted_at")).is_null())
             .order_by(Alias::new("updated_at"), Order::Desc);
         let rows = store
@@ -57,6 +78,8 @@ impl ScopedStorage {
                 Ok(serde_json::json!({
                     "id":column::<Uuid>(row,"id")?,
                     "title":column::<String>(row,"f_title")?,
+                    "view":column::<Option<serde_json::Value>>(row,"f_view")?,
+                    "sources":column::<Option<serde_json::Value>>(row,"f_sources")?,
                     "revision":column::<i64>(row,"revision")?,
                     "updated":column::<DateTime<Utc>>(row,"updated_at")?
                 }))
@@ -366,6 +389,7 @@ impl ResourceTransaction<'_> {
                 {
                     query
                         .value(Alias::new("f_snapshot"), "")
+                        .value(Alias::new("f_sources"), Option::<serde_json::Value>::None)
                         .value(Alias::new("f_title"), "");
                 }
                 if self.scope.module == crate::connections::memory::MODULE

@@ -1,12 +1,37 @@
 use super::*;
 use axum::{Extension, http::HeaderMap};
 use vox_core::tasks::{Task, TaskReader};
+// Only task-list clients receive this comparison value. Keep estimates and
+// other background metadata out so they never prompt a drawing refresh.
+#[derive(serde::Serialize)]
+pub(super) struct TaskView {
+    #[serde(flatten)]
+    task: Task,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blueprint_version: Option<String>,
+}
+impl TaskView {
+    fn new(task: Task, enabled: bool) -> Self {
+        if !enabled {
+            return Self {
+                task,
+                blueprint_version: None,
+            };
+        }
+        let blueprint_version = task.blueprint_version();
+        Self {
+            task,
+            blueprint_version: Some(blueprint_version),
+        }
+    }
+}
+
 type Routes = read_session::Routes<TaskReader>;
 pub(super) async fn list(
     State(state): State<AppState>,
     Extension(routes): Extension<Routes>,
     headers: HeaderMap,
-) -> Result<Json<Vec<Task>>, ApiError> {
+) -> Result<Json<Vec<TaskView>>, ApiError> {
     let service = &state.service;
     read_session::read(
         &state,
@@ -18,7 +43,12 @@ pub(super) async fn list(
             if tasks.iter().any(Task::needs_estimate) {
                 service.schedule_effort(reader.tenant());
             }
-            Ok(Json(tasks))
+            Ok(Json(
+                tasks
+                    .into_iter()
+                    .map(|task| TaskView::new(task, service.blueprints_enabled()))
+                    .collect(),
+            ))
         },
     )
     .await
@@ -92,7 +122,27 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(read().await.ok().unwrap().0[0].title, "Fresh task");
+        let row = read().await.ok().unwrap().0.remove(0);
+        assert_eq!(row.task.title, "Fresh task");
+        assert!(row.blueprint_version.is_none());
+        let original = TaskView::new(row.task, true);
+        let mut task = original.task;
+        task.remaining_minutes = Some(48);
+        let estimate = TaskView::new(task, true);
+        assert_eq!(estimate.blueprint_version, original.blueprint_version);
+        let mut task = estimate.task;
+        task.description = Some("New description".into());
+        let changed = TaskView::new(task, true);
+        assert_ne!(changed.blueprint_version, original.blueprint_version);
+        let mut task = changed.task;
+        task.subtasks = serde_json::from_value(json!([{
+            "id":Uuid::new_v4(),"title":"Review","done":false,"manual":true
+        }]))
+        .unwrap();
+        assert_ne!(
+            TaskView::new(task, true).blueprint_version,
+            changed.blueprint_version
+        );
         assert!(matches!(
             read().await,
             Err(ApiError(StatusCode::UNAUTHORIZED, _))
