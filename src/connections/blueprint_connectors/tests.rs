@@ -175,7 +175,8 @@ async fn scoped_provider_records_and_calendar_opt_in() {
             refresh_expires_in: None,
         },
     };
-    let now = Utc::now();
+    // Match connector storage precision even on hosts with nanosecond clocks.
+    let now = DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap();
     for (p, row) in [
         (
             Provider::DevRev,
