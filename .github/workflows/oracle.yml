@@ -31,7 +31,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: vox-suite/vox-bridge
-          ref: 1b44f550954f688d1e692b9e184afee296ca277a
+          ref: 96201835330f2bf1ccf333ac00a6b20478a174de
           path: bridge
           persist-credentials: false
       - uses: actions/checkout@v6
@@ -107,6 +107,7 @@ jobs:
           VOX_DEVREV_ENABLED: ${{ vars.VOX_DEVREV_ENABLED }}
           VOX_KRAM_PUBLIC_KEY: ${{ vars.VOX_KRAM_PUBLIC_KEY }}
           VOX_AGENT_MODEL: ${{ vars.VOX_AGENT_MODEL || 'gemini-3.1-flash-lite' }}
+          VOX_VOICE_MODEL: ${{ vars.VOX_VOICE_MODEL || 'assemblyai-gemma-4-31b' }}
           VOX_MEETINGS_GEMINI_KEY_SECRET: ${{ vars.VOX_MEETINGS_GEMINI_KEY_SECRET }}
         run: python3 release/gcloud-env.py release
       - name: Install the verified release over SSH

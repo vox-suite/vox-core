@@ -69,6 +69,7 @@ pub struct VoiceStream<'a> {
 }
 
 pub struct Agent {
+    voice: Option<voice_stream::Gateway>,
     client: reqwest::Client,
     model: String,
     api_key: String,
@@ -190,11 +191,14 @@ impl Agent {
             .ok()
             .filter(|key| !key.trim().is_empty())
             .ok_or_else(|| format!("{credential} is required when VOX_AGENT_MODEL is set"))?;
-        Ok(Some(Self::new(model, api_key, url.into())?))
+        let mut agent = Self::new(model, api_key, url.into())?;
+        agent.voice = voice_stream::Gateway::configured()?;
+        Ok(Some(agent))
     }
 
     fn new(model: String, api_key: String, url: String) -> Result<Self, reqwest::Error> {
         Ok(Self {
+            voice: None,
             client: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(TURN_TIMEOUT)
@@ -340,7 +344,7 @@ impl Agent {
         }
         let result = if let Some(tx) = deltas {
             messages[0]["content"] = json!(format!(
-                "{} Choose tools before speech. For direct answers use two short spoken sentences unless asked for detail. No markdown.",
+                "{} Choose tools before speech. Honor corrections and requested length. Answer only the final request, briefly and without markdown.",
                 messages[0]["content"].as_str().unwrap_or_default()
             ));
             voice_stream::while_connected(
@@ -917,7 +921,7 @@ Debrief schema:
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|s| s.starts_with("text/event-stream"))
         {
-            return voice_stream::read(response, tx, emitted).await;
+            return voice_stream::read(response, tx, emitted, &self.model, None).await;
         }
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|_| AgentError::Upstream)? {

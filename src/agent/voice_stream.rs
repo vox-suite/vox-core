@@ -4,6 +4,82 @@
 use super::{AgentError, Completion, MAX_MESSAGE_BYTES};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::Sender;
+use tokio::time::{Duration, Instant, timeout_at};
+
+const VOICE_MODEL: &str = "assemblyai-gemma-4-31b";
+const VOICE_URL: &str = "https://llmgw.us.assemblyai.com/v1/chat/completions";
+
+pub(super) struct Gateway {
+    url: String,
+    key: String,
+}
+
+impl Gateway {
+    pub(super) fn configured() -> Result<Option<Self>, &'static str> {
+        match std::env::var("VOX_VOICE_MODEL").as_deref() {
+            Ok(VOICE_MODEL) => {
+                let key = std::env::var("ASSEMBLY_AI_API_KEY")
+                    .ok()
+                    .filter(|k| !k.trim().is_empty())
+                    .ok_or("Missing AssemblyAI key for voice inference")?;
+                Ok(Some(Self {
+                    url: VOICE_URL.into(),
+                    key,
+                }))
+            }
+            Ok("default" | "") | Err(_) => Ok(None),
+            _ => Err("Unsupported VOX_VOICE_MODEL"),
+        }
+    }
+
+    async fn complete(
+        &self,
+        agent: &super::Agent,
+        messages: &[Value],
+        tools: &[Value],
+        tx: &Sender<Value>,
+        emitted: &mut bool,
+    ) -> Result<Completion, AgentError> {
+        let rule = super::Rule::service("orchestrator", "model").ok_or(AgentError::Denied)?;
+        super::authorize_dispatch(&rule)?;
+        let mut request =
+            json!({"model":VOICE_MODEL,"messages":messages,"stream":true,"max_tokens":1024});
+        if !tools.is_empty() {
+            request["tools"] = json!(tools);
+        }
+        // Bound time to first content, never time out an audible stream to
+        // race a second model. The shared HTTP client bounds the entire turn.
+        let deadline = Instant::now() + Duration::from_millis(1100);
+        let response = timeout_at(
+            deadline,
+            agent
+                .client
+                .post(&self.url)
+                .header(reqwest::header::AUTHORIZATION, &self.key)
+                .json(&request)
+                .send(),
+        )
+        .await
+        .map_err(|_| AgentError::Upstream)?
+        .map_err(|_| AgentError::Upstream)?;
+        if !response.status().is_success() {
+            eprintln!(
+                "voice_timing event=voice_gateway_rejected status={}",
+                response.status().as_u16()
+            );
+            return Err(AgentError::Upstream);
+        }
+        if !response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s.starts_with("text/event-stream"))
+        {
+            return Err(AgentError::Upstream);
+        }
+        read(response, tx, emitted, VOICE_MODEL, Some(deadline)).await
+    }
+}
 
 // A tool-only completion may never send a delta. Stop waiting as soon as
 // Bridge abandons the turn, before any operation can be dispatched.
@@ -28,13 +104,30 @@ pub(super) async fn plan(
     tx: &Sender<Value>,
 ) -> Result<Completion, AgentError> {
     let mut emitted = false;
+    if let Some(gateway) = &agent.voice {
+        let result = gateway
+            .complete(agent, messages, tools, tx, &mut emitted)
+            .await;
+        if emitted || tx.is_closed() || !needs_recovery(&result) {
+            return result;
+        }
+        eprintln!("voice_timing event=voice_model_fallback");
+    }
     let result = agent
         .completion(messages, tools, 1024, false, Some((tx, &mut emitted)))
         .await;
     if emitted || tools.is_empty() || tx.is_closed() {
         return result;
     }
-    let incomplete = match &result {
+    if !needs_recovery(&result) {
+        return result;
+    }
+    eprintln!("voice_timing event=retry_unspoken_completion");
+    agent.complete(messages, tools, 1024, false).await
+}
+
+fn needs_recovery(result: &Result<Completion, AgentError>) -> bool {
+    match result {
         Err(AgentError::Upstream) => true,
         Ok(c) => match c.choices.as_slice() {
             [choice] if choice.finish_reason == "tool_calls" => {
@@ -62,12 +155,7 @@ pub(super) async fn plan(
             _ => true,
         },
         _ => false,
-    };
-    if !incomplete {
-        return result;
     }
-    eprintln!("voice_timing event=retry_unspoken_completion");
-    agent.complete(messages, tools, 1024, false).await
 }
 
 #[derive(Default)]
@@ -149,10 +237,25 @@ pub(super) async fn read(
     mut response: reqwest::Response,
     tx: &Sender<Value>,
     emitted: &mut bool,
+    model: &str,
+    startup: Option<Instant>,
 ) -> Result<Completion, AgentError> {
     let mut state = Decoder::default();
     let mut total = 0;
-    while let Some(chunk) = response.chunk().await.map_err(|_| AgentError::Upstream)? {
+    loop {
+        let chunk = if let Some(until) = startup
+            && !*emitted
+            && state.call.is_none()
+        {
+            timeout_at(until, response.chunk())
+                .await
+                .map_err(|_| AgentError::Upstream)?
+        } else {
+            response.chunk().await
+        };
+        let Some(chunk) = chunk.map_err(|_| AgentError::Upstream)? else {
+            break;
+        };
         total += chunk.len();
         if total > 1024 * 1024 {
             return Err(AgentError::Upstream);
@@ -164,10 +267,12 @@ pub(super) async fn read(
                 if !*emitted && text.trim().is_empty() && state.finish.is_none() {
                     continue;
                 }
+                let mut frame = json!({"delta":text});
+                if !*emitted {
+                    frame["voice_model"] = json!(model);
+                }
                 *emitted = true;
-                tx.send(json!({"delta":text}))
-                    .await
-                    .map_err(|_| AgentError::Upstream)?;
+                tx.send(frame).await.map_err(|_| AgentError::Upstream)?;
             }
             if state.finish.is_some() {
                 return state.finish();
@@ -258,6 +363,75 @@ mod tests {
 mod recovery {
     use super::*;
     use axum::{Json, Router, routing::post};
+    #[tokio::test]
+    async fn voice_route_only_falls_back_before_first_spoken_delta() {
+        use axum::http::{HeaderMap, StatusCode};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        for mode in ["success", "rejected", "truncated"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let count = Arc::new(AtomicUsize::new(0));
+            let calls = count.clone();
+            let stream = [("content-type", "text/event-stream")];
+            let voice = move |headers: HeaderMap, Json(req): Json<Value>| async move {
+                assert_eq!(headers["authorization"], "voice-key");
+                assert_eq!(req["model"], VOICE_MODEL);
+                assert_eq!(req["max_tokens"], 1024);
+                assert_eq!(req["stream"], true);
+                assert_eq!(req["tools"][0]["function"]["name"], "show_workspace");
+                let status = if mode == "rejected" {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::OK
+                };
+                let finish = (mode != "truncated").then_some("stop");
+                let frame =
+                    json!({"choices":[{"delta":{"content":"Voice"},"finish_reason":finish}]});
+                (status, stream, format!("data: {frame}\n"))
+            };
+            let app=Router::new().route("/voice",post(voice)).route("/general",post(move || {
+                calls.fetch_add(1,Ordering::SeqCst);
+                async move {
+                    let frame=json!({"choices":[{"delta":{"content":"General"},"finish_reason":"stop"}]});
+                    (stream,format!("data: {frame}\n"))
+                }
+            }));
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let mut agent = super::super::Agent::new(
+                "normal".into(),
+                "general-key".into(),
+                format!("{url}/general"),
+            )
+            .unwrap();
+            agent.voice = Some(Gateway {
+                key: "voice-key".into(),
+                url: format!("{url}/voice"),
+            });
+            let (tx, mut rx) = tokio::sync::mpsc::channel(3);
+            let result = plan(
+                &agent,
+                &[],
+                &[super::super::workspace::schema(None, true)],
+                &tx,
+            )
+            .await;
+            assert_eq!(result.is_err(), mode == "truncated");
+            let fallback = mode == "rejected";
+            assert_eq!(count.load(Ordering::SeqCst), usize::from(fallback));
+            let frame = rx.try_recv().unwrap();
+            assert_eq!(
+                frame["voice_model"],
+                if fallback { "normal" } else { VOICE_MODEL }
+            );
+            assert_eq!(frame["delta"], if fallback { "General" } else { "Voice" });
+            assert!(rx.try_recv().is_err());
+            server.abort();
+        }
+    }
+
     #[tokio::test]
     async fn retries_unspoken_plans_only_and_never_dispatches() {
         for spoken in [true, false] {

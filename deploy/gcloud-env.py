@@ -59,7 +59,7 @@ def main(destination):
         provider["VOX_KRAM_PUBLIC_KEY"] = public
     if model := os.environ.get("VOX_AGENT_MODEL"):
         credential = "GEMINI_API_KEY" if model.startswith("gemini-") else "OPENAI_API_KEY"
-        provider.update(VOX_AGENT_MODEL=model)
+        provider.update(VOX_AGENT_MODEL=model, VOX_VOICE_MODEL=os.environ.get("VOX_VOICE_MODEL", "default"))
         provider[credential] = secret(credential)
     if meetings_key_secret := os.environ.get("VOX_MEETINGS_GEMINI_KEY_SECRET"):
         provider["VOX_MEETINGS_GEMINI_API_KEY"] = secret(meetings_key_secret)
