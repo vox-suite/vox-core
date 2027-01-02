@@ -314,7 +314,7 @@ impl Agent {
                 && !call.id.is_empty()
                 && call.function.name == workspace::NAME
             {
-                return workspace::resolve(&call.function.arguments, active, drawing);
+                return workspace::resolve(&call.function.arguments, active, drawing, transcript);
             }
             if call.function.name == tasks::NAME {
                 let mut focus = None;
