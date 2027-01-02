@@ -510,6 +510,7 @@ async fn voice_reply(
         StatusCode::SERVICE_UNAVAILABLE,
         "agent_unavailable",
     ))?;
+    let lookup_started = std::time::Instant::now();
     let scope = match turn.desktop_session {
         Some(id) => state
             .service
@@ -523,6 +524,7 @@ async fn voice_reply(
         && headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()) == Some("application/x-ndjson")
         && let Some((_, tenant)) = scope
     {
+        let lookup_ms = lookup_started.elapsed().as_millis();
         let (tx, rx) = tokio::sync::mpsc::channel::<serde_json::Value>(16);
         let agent = agent.clone();
         let service = state.service.clone();
@@ -547,7 +549,10 @@ async fn voice_reply(
             Some((Ok::<_, std::convert::Infallible>(line), rx))
         });
         return Ok((
-            [(header::CONTENT_TYPE, "application/x-ndjson")],
+            [
+                ("content-type", "application/x-ndjson".to_owned()),
+                ("x-vox-owner-ms", lookup_ms.to_string()),
+            ],
             axum::body::Body::from_stream(frames),
         )
             .into_response());
