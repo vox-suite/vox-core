@@ -21,6 +21,7 @@ pub(super) fn start(
     tokio::spawn(async move {
         let stream = vox_core::agent::VoiceStream {
             tx: &tx,
+            preview: preview.clone(),
             session,
             confirmation,
         };
@@ -36,8 +37,8 @@ pub(super) fn start(
             )
             .await
         {
-            // Only complete, bounded speech may reach the Bridge's private
-            // buffer. Keep the original frames for the authoritative stream.
+            // Single-sentence replies and non-streamed answers may not have
+            // an opening preview. Keep the complete reply as a fallback.
             if let Some((revision, out)) = preview
                 && !tx.is_closed()
                 && result.as_object().is_some_and(|o| o.len() == 1)

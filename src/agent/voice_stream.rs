@@ -6,6 +6,14 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::Sender;
 use tokio::time::{Duration, Instant, timeout_at};
 
+type Preview = (usize, Sender<Value>);
+
+pub(super) struct Live<'a> {
+    agent: &'a super::Agent,
+    messages: &'a [Value],
+    preview: Option<Preview>,
+}
+
 const VOICE_MODEL: &str = "gemma-4-31b";
 const VOICE_URL: &str = "https://llm-gateway.assemblyai.com/v1/chat/completions";
 
@@ -41,6 +49,7 @@ impl Gateway {
         tools: &[Value],
         tx: &Sender<Value>,
         emitted: &mut bool,
+        preview: Option<Preview>,
     ) -> Result<Completion, AgentError> {
         let rule = super::Rule::service("orchestrator", "model").ok_or(AgentError::Denied)?;
         super::authorize_dispatch(&rule)?;
@@ -91,7 +100,19 @@ impl Gateway {
         {
             return Err(AgentError::Upstream);
         }
-        read(response, tx, emitted, VOICE_MODEL, Some(deadline)).await
+        read(
+            response,
+            tx,
+            emitted,
+            VOICE_MODEL,
+            Some(deadline),
+            Some(Live {
+                agent,
+                messages,
+                preview,
+            }),
+        )
+        .await
     }
 }
 
@@ -116,11 +137,12 @@ pub(super) async fn plan(
     messages: &[Value],
     tools: &[Value],
     tx: &Sender<Value>,
+    preview: Option<Preview>,
 ) -> Result<Completion, AgentError> {
     let mut emitted = false;
     if let Some(gateway) = &agent.voice {
         let result = gateway
-            .complete(agent, messages, tools, tx, &mut emitted)
+            .complete(agent, messages, tools, tx, &mut emitted, preview)
             .await;
         if emitted || tx.is_closed() || !needs_recovery(&result) {
             return result;
@@ -247,18 +269,104 @@ impl Decoder {
     }
 }
 
+// Only send a bounded sentence, never a tool frame or a guessed word.
+// A draft preview is private. Commit and the authoritative deltas follow
+// independently and are checked again at the synthesizer.
+fn opening(text: &str) -> Option<&str> {
+    let text = text.trim_start();
+    for (i, c) in text.char_indices().take_while(|(i, _)| *i < 640) {
+        if !matches!(c, '.' | '!' | '?') {
+            continue;
+        }
+        let (head, tail) = text.split_at(i + 1);
+        if (tail.is_empty() || tail.starts_with(char::is_whitespace))
+            && head.chars().count() >= 4
+            && !head.ends_with("...")
+        {
+            return Some(head);
+        }
+    }
+    None
+}
+
+// A slow text stream may already be audible. A single bounded, tool-free
+// repair can finish it only if every emitted byte is reproduced exactly.
+// Unlike retrying a turn this cannot replay a prefix or dispatch an action.
+async fn recover_text(
+    agent: &super::Agent,
+    mut messages: Vec<Value>,
+    prefix: String,
+) -> Option<String> {
+    messages.push(json!({"role":"assistant","content":prefix}));
+    messages.push(json!({"role":"user","content":"Finish the spoken answer. Return the full answer starting with the previous assistant text verbatim. No tools."}));
+    let result = agent.complete(&messages, &[], 1024, false).await.ok()?;
+    let [choice] = result.choices.as_slice() else {
+        return None;
+    };
+    if choice.finish_reason != "stop" || !choice.message.tool_calls.is_empty() {
+        return None;
+    }
+    let full = choice.message.content.as_deref()?;
+    verified_tail(&prefix, full).map(str::to_owned)
+}
+
+fn verified_tail<'a>(prefix: &str, full: &'a str) -> Option<&'a str> {
+    if prefix.trim().is_empty() || full.len() > MAX_MESSAGE_BYTES {
+        return None;
+    }
+    let tail = full.strip_prefix(prefix)?;
+    if tail.trim().is_empty() || tail.trim_start().starts_with(prefix.trim()) {
+        return None;
+    }
+    Some(tail)
+}
+
 pub(super) async fn read(
     mut response: reqwest::Response,
     tx: &Sender<Value>,
     emitted: &mut bool,
     model: &str,
     startup: Option<Instant>,
+    mut live: Option<Live<'_>>,
 ) -> Result<Completion, AgentError> {
     let mut state = Decoder::default();
     let mut total = 0;
+    let mut last_text = Instant::now();
+    let mut attempted = false;
+    let mut repair = None;
     loop {
-        let chunk = if let Some(until) = startup
-            && !*emitted
+        // A pending repair lives across comments, pings and partial SSE
+        // frames. Actual text progress cancels it. No detached requests.
+        let chunk = if *emitted {
+            let limit = last_text + Duration::from_secs(4);
+            tokio::select! {
+                biased;
+                _=tokio::time::sleep_until(limit)=>{
+                    eprintln!("voice_timing event=voice_stream_stalled");
+                    return Err(AgentError::Upstream)
+                },
+                _=tokio::time::sleep_until(last_text+Duration::from_millis(900)), if !attempted && live.is_some()=>{
+                    if let Some(ctx)=live.as_ref(){
+                        attempted=true;
+                        eprintln!("voice_timing event=voice_stream_slow");
+                        repair=Some(Box::pin(recover_text(ctx.agent,ctx.messages.to_vec(),state.content.clone())));
+                    }
+                    continue
+                },
+                result=response.chunk()=>result,
+                tail=async {repair.as_mut().unwrap().await}, if repair.is_some()=>{
+                    repair=None;
+                    if let Some(tail)=tail {
+                        eprintln!("voice_timing event=voice_stream_recovered");
+                        tx.send(json!({"delta":tail,"recovery_model":live.as_ref().unwrap().agent.model})).await.map_err(|_|AgentError::Upstream)?;
+                        state.content.push_str(&tail);
+                        state.finish=Some("stop".into());
+                        return state.finish();
+                    }
+                    continue
+                }
+            }
+        } else if let Some(until) = startup
             && state.call.is_none()
         {
             timeout_at(until, response.chunk())
@@ -280,6 +388,17 @@ pub(super) async fn read(
             if let Some(text) = state.line(&line)? {
                 if !*emitted && text.trim().is_empty() && state.finish.is_none() {
                     continue;
+                }
+                repair = None;
+                if !text.trim().is_empty() {
+                    last_text = Instant::now();
+                }
+                if let Some(ctx) = live.as_mut()
+                    && ctx.preview.is_some()
+                    && let Some(head) = opening(&state.content)
+                    && let Some((revision, out)) = ctx.preview.take()
+                {
+                    let _ = out.try_send(json!({"preview":revision,"speech":head,"opening":true}));
                 }
                 let mut frame = json!({"delta":text});
                 if !*emitted {
@@ -377,6 +496,129 @@ mod tests {
 mod recovery {
     use super::*;
     use axum::{Json, Router, routing::post};
+    #[test]
+    fn opening_and_recovery_are_bounded_and_exact() {
+        assert_eq!(opening("The number is 3.14"), None);
+        assert_eq!(
+            opening("First sentence. Another one."),
+            Some("First sentence.")
+        );
+        assert_eq!(opening(&"x".repeat(700)), None);
+        assert_eq!(verified_tail("First.", "First. Second."), Some(" Second."));
+        for invalid in [
+            "First.",
+            "First! Second.",
+            "First. First. Second.",
+            " First. Second.",
+        ] {
+            assert_eq!(verified_tail("First.", invalid), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_speech_only_appends_a_verified_suffix() {
+        use axum::body::Body;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        for aligned in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = calls.clone();
+            let primary = post(move || async move {
+                let stream = futures_util::stream::unfold(0, move |i| async move {
+                    let data = match i {
+                        0 => format!(
+                            "data: {}\n",
+                            json!({"choices":[{"delta":{"content":"First sentence."}}]})
+                        ),
+                        1 => {
+                            tokio::time::sleep(Duration::from_millis(950)).await;
+                            ": keepalive\n".to_owned()
+                        }
+                        2 => {
+                            tokio::time::sleep(Duration::from_millis(if aligned {
+                                8600
+                            } else {
+                                400
+                            }))
+                            .await;
+                            format!(
+                                "data: {}\n",
+                                json!({"choices":[{"delta":{"content":" Original."},"finish_reason":"stop"}]})
+                            )
+                        }
+                        _ => return None,
+                    };
+                    Some((Ok::<_, std::convert::Infallible>(data), i + 1))
+                });
+                (
+                    [("content-type", "text/event-stream")],
+                    Body::from_stream(stream),
+                )
+            });
+            let secondary = post(move |Json(request): Json<Value>| {
+                count.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    assert!(request.get("tools").is_none());
+                    assert_eq!(request["messages"][0]["content"], "First sentence.");
+                    tokio::time::sleep(Duration::from_millis(110)).await;
+                    let text = if aligned {
+                        "First sentence. Verified."
+                    } else {
+                        "Different text."
+                    };
+                    Json(json!({"choices":[{"finish_reason":"stop","message":{"content":text}}]}))
+                }
+            });
+            let app = Router::new()
+                .route("/voice", primary)
+                .route("/general", secondary);
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let mut agent =
+                super::super::Agent::new("normal".into(), "test".into(), format!("{url}/general"))
+                    .unwrap();
+            agent.voice = Some(Gateway {
+                url: format!("{url}/voice"),
+                key: "test".into(),
+                unavailable_until: Default::default(),
+            });
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            let (preview, mut early) = tokio::sync::mpsc::channel(1);
+            let begin = Instant::now();
+            let task =
+                tokio::spawn(async move { plan(&agent, &[], &[], &tx, Some((2, preview))).await });
+            let head = tokio::time::timeout(Duration::from_millis(800), early.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(head["preview"], 2);
+            assert_eq!(head["speech"], "First sentence.");
+            assert!(!task.is_finished());
+            let done = tokio::time::timeout(Duration::from_secs(3), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let tail = if aligned { " Verified." } else { " Original." };
+            assert_eq!(rx.recv().await.unwrap()["delta"], "First sentence.");
+            assert_eq!(rx.recv().await.unwrap()["delta"], tail);
+            assert!(rx.recv().await.is_none());
+            assert_eq!(
+                done.choices[0].message.content.as_ref().unwrap(),
+                &format!("First sentence.{tail}")
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            eprintln!(
+                "stall check aligned={aligned} finished_ms={}",
+                begin.elapsed().as_millis()
+            );
+            server.abort();
+        }
+    }
+
     #[tokio::test]
     async fn voice_route_only_falls_back_before_first_spoken_delta() {
         use axum::http::{HeaderMap, StatusCode};
@@ -433,6 +675,7 @@ mod recovery {
                 &[],
                 &[super::super::workspace::schema(None, true)],
                 &tx,
+                None,
             )
             .await;
             assert_eq!(result.is_err(), mode == "truncated");
@@ -483,6 +726,7 @@ mod recovery {
                 &[],
                 &[super::super::workspace::schema(None, true)],
                 &tx,
+                None,
             )
             .await;
             if spoken {

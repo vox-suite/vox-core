@@ -62,6 +62,8 @@ pub struct VoiceExchange {
 const VOICE_PERSONALITY: &str = "You are speaking on the phone. The caller already knows who they are speaking with. Give your name only if asked. Lead with the answer in one or two short spoken sentences. Use contractions and everyday words. Ask one focused question when clarification would help. Skip markdown and stage directions. You can only have a conversation. You have no account data or ability to take actions.";
 
 pub struct VoiceStream<'a> {
+    /// Only the authenticated private draft stream can prepare speech.
+    pub preview: Option<(usize, tokio::sync::mpsc::Sender<Value>)>,
     pub tx: &'a tokio::sync::mpsc::Sender<Value>,
     pub session: Option<Uuid>,
     /// Held by the authenticated request reader until STT confirms this turn.
@@ -257,7 +259,9 @@ impl Agent {
     ) -> Result<Value, AgentError> {
         let deltas = stream.as_ref().map(|s| s.tx);
         let session = stream.as_ref().and_then(|s| s.session);
-        let confirmation = stream.and_then(|s| s.confirmation);
+        let (confirmation, preview) = stream
+            .map(|s| (s.confirmation, s.preview))
+            .unwrap_or_default();
         if confirmation.is_some() && self.turns.available_permits() <= 2 {
             return Err(AgentError::Busy);
         }
@@ -349,7 +353,7 @@ impl Agent {
             ));
             voice_stream::while_connected(
                 tx,
-                voice_stream::plan(self, &messages, &tools, tx),
+                voice_stream::plan(self, &messages, &tools, tx, preview),
             )
             .await?
         } else {
@@ -921,7 +925,7 @@ Debrief schema:
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|s| s.starts_with("text/event-stream"))
         {
-            return voice_stream::read(response, tx, emitted, &self.model, None).await;
+            return voice_stream::read(response, tx, emitted, &self.model, None, None).await;
         }
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|_| AgentError::Upstream)? {
