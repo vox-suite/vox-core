@@ -61,6 +61,13 @@ pub struct VoiceExchange {
 
 const VOICE_PERSONALITY: &str = "You are speaking on the phone. The caller already knows who they are speaking with. Give your name only if asked. Lead with the answer in one or two short spoken sentences. Use contractions and everyday words. Ask one focused question when clarification would help. Skip markdown and stage directions. You can only have a conversation. You have no account data or ability to take actions.";
 
+pub struct VoiceStream<'a> {
+    pub tx: &'a tokio::sync::mpsc::Sender<Value>,
+    pub session: Option<Uuid>,
+    /// Held by the authenticated request reader until STT confirms this turn.
+    pub confirmation: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
 pub struct Agent {
     client: reqwest::Client,
     model: String,
@@ -242,9 +249,14 @@ impl Agent {
         scope: Option<(&ConnectionService, Uuid)>,
         ui: bool,
         active: Option<&str>,
-        stream: Option<(&tokio::sync::mpsc::Sender<Value>, Option<Uuid>)>,
+        stream: Option<VoiceStream<'_>>,
     ) -> Result<Value, AgentError> {
-        let deltas = stream.map(|(tx, _)| tx);
+        let deltas = stream.as_ref().map(|s| s.tx);
+        let session = stream.as_ref().and_then(|s| s.session);
+        let confirmation = stream.and_then(|s| s.confirmation);
+        if confirmation.is_some() && self.turns.available_permits() <= 2 {
+            return Err(AgentError::Busy);
+        }
         let drawing = scope.is_some_and(|(s, _)| s.blueprints_enabled());
         authorize_dispatch(&Rule::agent_dispatch())?;
         let valid = |text: &str| !text.trim().is_empty() && text.len() <= MAX_MESSAGE_BYTES;
@@ -259,8 +271,13 @@ impl Agent {
         }
         let _permit = self.turns.try_acquire().map_err(|_| AgentError::Busy)?;
         // Revalidate early lookups after inference, including direct lessons.
-        let verify_session = async || -> Result<(), AgentError> {
-            if let (Some((service, tenant)), Some((tx, Some(id)))) = (scope, stream) {
+        let verify_session = async move || -> Result<(), AgentError> {
+            // A draft may plan, but cannot dispatch. An abandoned request
+            // drops the sender and fails closed even for a completed plan.
+            if let Some(gate) = confirmation {
+                gate.await.map_err(|_| AgentError::Denied)?;
+            }
+            if let (Some((service, tenant)), Some(tx), Some(id)) = (scope, deltas, session) {
                 let owner = voice_stream::while_connected(tx, async {
                     service
                         .active_desktop_owner(id)

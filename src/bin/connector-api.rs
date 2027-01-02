@@ -512,7 +512,7 @@ async fn voice_reply(
         StatusCode::SERVICE_UNAVAILABLE,
         "agent_unavailable",
     ))?;
-    let (turn, owner, lookup_ms, early) =
+    let (turn, owner, lookup_ms, early, drafts, prepared) =
         read_voice::receive(&state, &headers, request).await?;
     let scope = owner.map(|tenant| (state.service.as_ref(), tenant));
     // Keep the legacy JSON contract for phone, drawings, and older Bridges.
@@ -520,25 +520,18 @@ async fn voice_reply(
         && headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()) == Some("application/x-ndjson")
         && let Some((_, tenant)) = scope
     {
-        let (tx, rx) = tokio::sync::mpsc::channel::<serde_json::Value>(16);
-        let agent = agent.clone();
-        let service = state.service.clone();
-        tokio::spawn(async move {
-            let result = agent
-                .voice_stream(
-                    &turn.identity,
-                    &turn.history,
-                    &turn.transcript,
-                    Some((&service, tenant)),
-                    turn.workspace_v1,
-                    None,
-                    Some((&tx, early)),
-                )
-                .await;
-            if let Ok(result) = result {
-                let _ = tx.send(json!({"result":result})).await;
-            }
-        });
+        let lead = prepared.as_ref().map(|(lead, _)| *lead);
+        let rx = match prepared {
+            Some((_, rx)) => rx,
+            None => read_voice::start(
+                agent.clone(),
+                state.service.clone(),
+                tenant,
+                turn,
+                early,
+                None,
+            ),
+        };
         let frames = futures_util::stream::unfold(rx, |mut rx| async move {
             let line = format!("{}\n", rx.recv().await?);
             Some((Ok::<_, std::convert::Infallible>(line), rx))
@@ -548,6 +541,11 @@ async fn voice_reply(
                 ("content-type", "application/x-ndjson".to_owned()),
                 ("x-vox-owner-ms", lookup_ms.to_string()),
                 ("x-vox-prepared", early.is_some().to_string()),
+                ("x-vox-drafts", drafts.to_string()),
+                (
+                    "x-vox-draft-lead-ms",
+                    lead.map(|ms| ms.to_string()).unwrap_or_default(),
+                ),
             ],
             axum::body::Body::from_stream(frames),
         )
