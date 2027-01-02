@@ -6,12 +6,13 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::Sender;
 use tokio::time::{Duration, Instant, timeout_at};
 
-const VOICE_MODEL: &str = "assemblyai-gemma-4-31b";
-const VOICE_URL: &str = "https://llmgw.us.assemblyai.com/v1/chat/completions";
+const VOICE_MODEL: &str = "gemma-4-31b";
+const VOICE_URL: &str = "https://llm-gateway.assemblyai.com/v1/chat/completions";
 
 pub(super) struct Gateway {
     url: String,
     key: String,
+    unavailable_until: std::sync::Mutex<Option<Instant>>,
 }
 
 impl Gateway {
@@ -25,6 +26,7 @@ impl Gateway {
                 Ok(Some(Self {
                     url: VOICE_URL.into(),
                     key,
+                    unavailable_until: Default::default(),
                 }))
             }
             Ok("default" | "") | Err(_) => Ok(None),
@@ -42,8 +44,16 @@ impl Gateway {
     ) -> Result<Completion, AgentError> {
         let rule = super::Rule::service("orchestrator", "model").ok_or(AgentError::Denied)?;
         super::authorize_dispatch(&rule)?;
-        let mut request =
-            json!({"model":VOICE_MODEL,"messages":messages,"stream":true,"max_tokens":1024});
+        // Do not add a rejected provider round trip to every spoken draft.
+        if self
+            .unavailable_until
+            .lock()
+            .unwrap()
+            .is_some_and(|t| Instant::now() < t)
+        {
+            return Err(AgentError::Upstream);
+        }
+        let mut request = json!({"model":VOICE_MODEL,"messages":messages,"stream":true,"max_tokens":1024,"service_tier":"fast","reasoning_effort":"none"});
         if !tools.is_empty() {
             request["tools"] = json!(tools);
         }
@@ -63,6 +73,10 @@ impl Gateway {
         .map_err(|_| AgentError::Upstream)?
         .map_err(|_| AgentError::Upstream)?;
         if !response.status().is_success() {
+            if matches!(response.status().as_u16(), 400..=404 | 429) {
+                *self.unavailable_until.lock().unwrap() =
+                    Some(Instant::now() + Duration::from_secs(60));
+            }
             eprintln!(
                 "voice_timing event=voice_gateway_rejected status={}",
                 response.status().as_u16()
@@ -379,11 +393,13 @@ mod recovery {
             let voice = move |headers: HeaderMap, Json(req): Json<Value>| async move {
                 assert_eq!(headers["authorization"], "voice-key");
                 assert_eq!(req["model"], VOICE_MODEL);
+                assert_eq!(req["service_tier"], "fast");
+                assert_eq!(req["reasoning_effort"], "none");
                 assert_eq!(req["max_tokens"], 1024);
                 assert_eq!(req["stream"], true);
                 assert_eq!(req["tools"][0]["function"]["name"], "show_workspace");
                 let status = if mode == "rejected" {
-                    StatusCode::SERVICE_UNAVAILABLE
+                    StatusCode::BAD_REQUEST
                 } else {
                     StatusCode::OK
                 };
@@ -408,6 +424,7 @@ mod recovery {
             .unwrap();
             agent.voice = Some(Gateway {
                 key: "voice-key".into(),
+                unavailable_until: Default::default(),
                 url: format!("{url}/voice"),
             });
             let (tx, mut rx) = tokio::sync::mpsc::channel(3);
@@ -420,6 +437,17 @@ mod recovery {
             .await;
             assert_eq!(result.is_err(), mode == "truncated");
             let fallback = mode == "rejected";
+            assert_eq!(
+                agent
+                    .voice
+                    .as_ref()
+                    .unwrap()
+                    .unavailable_until
+                    .lock()
+                    .unwrap()
+                    .is_some(),
+                fallback
+            );
             assert_eq!(count.load(Ordering::SeqCst), usize::from(fallback));
             let frame = rx.try_recv().unwrap();
             assert_eq!(
