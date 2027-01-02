@@ -55,10 +55,14 @@ jobs:
                   dict(role="system", content="Answer spoken questions briefly."),
                   dict(role="user", content="What is the capital of France?")
               ], stream=True, max_tokens=1024)
+              if model=="gemma-4-31b":
+                  payload["service_tier"]="fast"
+                  if with_tools:
+                      payload["reasoning_effort"]="none"
               if with_tools:
                   payload["tools"] = [dict(type="function", function=dict(name="clock",
                       description="Get current time", parameters=dict(type="object", properties={})))]
-              req = urllib.request.Request("https://llmgw.us.assemblyai.com/v1/chat/completions",
+              req = urllib.request.Request("https://llm-gateway.assemblyai.com/v1/chat/completions",
                   data=json.dumps(payload).encode(), headers={"Authorization": key,"Content-Type":"application/json"})
               print(model, "tools", with_tools)
               start = time.monotonic()
@@ -81,7 +85,7 @@ jobs:
                                   print("completed",c["finish_reason"]=="stop")
               except urllib.error.HTTPError as e:
                   data = e.read(4096).lower()
-                  print(e.code,[s for s in ("model","tools","parameter","invalid","credit","region","access","tier","stream","authorization","balance","billing","permission","unsupported","available","not found") if s.encode() in data])
+                  print(e.code,[s for s in ("model","tools","parameter","invalid","credit","region","access","tier","stream","authorization","balance","billing","permission","unsupported","available","not found","reasoning","fast","paid","enabled","allow","organization","project","contact","disabled") if s.encode() in data])
           for model in ("assemblyai-gemma-4-31b","gemma-4-31b"):
               for with_tools in (False,True):
                   probe(model, with_tools)
