@@ -5,6 +5,19 @@ use super::{AgentError, Completion, MAX_MESSAGE_BYTES};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::Sender;
 
+// A tool-only completion may never send a delta. Stop waiting as soon as
+// Bridge abandons the turn, before any operation can be dispatched.
+pub(super) async fn while_connected<T>(
+    tx: &Sender<Value>,
+    completion: impl std::future::Future<Output = Result<T, AgentError>>,
+) -> Result<T, AgentError> {
+    tokio::select! {
+        biased;
+        _ = tx.closed() => Err(AgentError::Upstream),
+        result = completion => result,
+    }
+}
+
 #[derive(Default)]
 struct Decoder {
     buffer: Vec<u8>,
@@ -113,6 +126,27 @@ pub(super) async fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn disconnected_tool_turn_releases_permit_without_dispatch() {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let slots = tokio::sync::Semaphore::new(1);
+        let permit = slots.try_acquire().unwrap();
+        let (answer, delayed) = tokio::sync::oneshot::channel::<()>();
+        let mut operation = Box::pin(async {
+            let _permit = permit;
+            while_connected(&tx, async {
+                delayed.await.unwrap();
+                Ok(())
+            })
+            .await
+        });
+        assert!(futures_util::poll!(&mut operation).is_pending());
+        drop(rx);
+        answer.send(()).unwrap();
+        assert!(operation.await.is_err());
+        assert_eq!(slots.available_permits(), 1);
+    }
+
     #[test]
     fn deltas_are_verbatim_and_must_finish() {
         let mut state = Decoder::default();

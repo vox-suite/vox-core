@@ -291,8 +291,11 @@ impl Agent {
                 "{} Start with a short, direct spoken sentence. Default to two sentences unless asked for detail. No markdown.",
                 messages[0]["content"].as_str().unwrap_or_default()
             ));
-            self.completion(&messages, &tools, 1024, false, Some(tx))
-                .await?
+            voice_stream::while_connected(
+                tx,
+                self.completion(&messages, &tools, 1024, false, Some(tx)),
+            )
+            .await?
         } else {
             self.complete(&messages, &tools, 1024, false).await?
         };
@@ -303,6 +306,9 @@ impl Agent {
             && choice.finish_reason == "tool_calls"
             && let [call] = choice.message.tool_calls.as_slice()
         {
+            if deltas.is_some_and(|tx| tx.is_closed()) {
+                return Err(AgentError::Upstream);
+            }
             if ui
                 && call.kind == "function"
                 && !call.id.is_empty()
