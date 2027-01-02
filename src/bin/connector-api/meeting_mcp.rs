@@ -113,6 +113,8 @@ async fn serve(
                         State(state),
                         Tenant(tenant),
                         Json(ChatInput {
+                            memory_version: None,
+                            memory_mode: None,
                             message: question,
                             timezone: Some(zone.into()),
                             meetings_only: true,

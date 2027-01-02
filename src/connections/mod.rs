@@ -10,6 +10,7 @@ mod effort;
 pub mod fold;
 mod functions;
 pub mod meeting_access;
+pub mod memory;
 mod oauth_link;
 mod page_checkpoint;
 pub mod playstation_history;
@@ -205,6 +206,11 @@ impl Credentials {
 pub struct ConnectionService {
     storage: StorageHost,
     cipher: Cipher,
+    memory_key: ring::hmac::Key,
+    memory_enabled: bool,
+    memory_chat: bool,
+    memory_voice: bool,
+    memory_pilot: Option<memory::pilot::Pilot>,
     kram: Option<crate::kram::Sealer>,
     spotify: Option<spotify::Client>,
     playstation: Option<playstation::Client>,
@@ -318,6 +324,11 @@ impl ConnectionService {
         Ok(Self {
             storage,
             cipher: Cipher::new(key)?,
+            memory_key: memory::receipt_key(key),
+            memory_enabled: false,
+            memory_chat: false,
+            memory_voice: false,
+            memory_pilot: None,
             kram: None,
             spotify,
             playstation,

@@ -32,6 +32,19 @@ pub struct TopologyEdge {
 }
 
 impl TopologyEdge {
+    pub(crate) fn storage_allows(&self, module: &str, resource: &str, op: Operation) -> bool {
+        self.storage_instance(module).is_some()
+            && self.resource.as_deref() == Some(resource)
+            && self.operations.contains(&op)
+    }
+
+    pub(crate) fn restrict_to_cleanup(&mut self, module: &str, resource: &str) {
+        if self.storage_instance(module).is_some() && self.resource.as_deref() == Some(resource) {
+            self.operations.retain(|op| *op != Operation::Write);
+            self.purpose = "Review and erase existing personal memories";
+        }
+    }
+
     pub fn storage_instance(&self, module: &str) -> Option<Uuid> {
         self.instance_id
             .filter(|_| self.kind == "storage" && self.from == module)

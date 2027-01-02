@@ -23,6 +23,7 @@ sha2 = "0.10"
 tracing = "0.1"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+unicode-normalization = "0.1"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 vox-connections = { git = "https://github.com/vox-suite/vox-connections.git", rev = "ff17e165b38f44a8326620a73019f5055bd790c0" }

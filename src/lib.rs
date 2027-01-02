@@ -293,6 +293,17 @@ impl ScopedStorage {
         resource: Option<&str>,
         operation: Operation,
     ) -> Result<(DatabaseTransaction, i64)> {
+        self.transaction_for(&[(resource, operation)]).await
+    }
+
+    // Verify every grant under the same binding lock for atomic multi-resource changes.
+    async fn transaction_for(
+        &self,
+        requirements: &[(Option<&str>, Operation)],
+    ) -> Result<(DatabaseTransaction, i64)> {
+        if requirements.is_empty() {
+            return Err(StorageError::Denied);
+        }
         let tx = self.db.begin().await.map_err(backend)?;
         tx.query_one(stmt(
             "SELECT set_config('vox.tenant_id', $1, true), set_config('vox.instance_id', $2, true)",
@@ -303,7 +314,7 @@ impl ScopedStorage {
         ))
         .await
         .map_err(backend)?;
-        let lock = if operation == Operation::Read {
+        let lock = if requirements.iter().all(|(_, op)| *op == Operation::Read) {
             "FOR SHARE"
         } else {
             "FOR UPDATE"
@@ -315,13 +326,15 @@ impl ScopedStorage {
         )).await.map_err(backend)?.ok_or(StorageError::Denied)?;
         let grants: Vec<Grant> = serde_json::from_value(column(&binding, "grants")?)
             .map_err(|_| StorageError::Backend)?;
-        if !grants.iter().any(|grant| {
-            resource.is_none_or(|name| name == grant.resource)
-                && grant.storage_rule(&self.module).allows(operation)
-        }) {
-            return Err(StorageError::Denied);
+        for &(resource, operation) in requirements {
+            if !grants.iter().any(|grant| {
+                resource.is_none_or(|name| name == grant.resource)
+                    && grant.storage_rule(&self.module).allows(operation)
+            }) {
+                return Err(StorageError::Denied);
+            }
         }
-        if operation == Operation::Delete {
+        if requirements.iter().any(|(_, op)| *op == Operation::Delete) {
             tx.query_one(stmt(
                 "SELECT set_config('vox.storage_operation', 'delete', true)",
                 [],

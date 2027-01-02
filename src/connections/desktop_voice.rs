@@ -15,6 +15,7 @@ pub struct VoiceTicket {
 #[derive(Serialize)]
 pub struct DesktopVoiceSession {
     pub tenant_id: Uuid,
+    pub memory_v1: bool,
     pub blueprint_v1: bool,
     pub session_id: Uuid,
     pub identity: AgentIdentity,
@@ -76,6 +77,7 @@ impl ConnectionService {
         Ok(Some(DesktopVoiceSession {
             tenant_id: crate::column(&row, "tenant_id")?,
             blueprint_v1: true,
+            memory_v1: self.memory_voice_enabled(crate::column(&row, "tenant_id")?),
             session_id: crate::column(&row, "session_id")?,
             identity,
         }))

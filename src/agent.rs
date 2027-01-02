@@ -1,5 +1,6 @@
 pub mod blueprint;
 mod discovery;
+mod memory;
 pub mod recap;
 mod tasks;
 mod voice_stream;
@@ -62,6 +63,7 @@ pub struct VoiceExchange {
 const VOICE_PERSONALITY: &str = "You are speaking on the phone. The caller already knows who they are speaking with. Give your name only if asked. Lead with the answer in one or two short spoken sentences. Use contractions and everyday words. Ask one focused question when clarification would help. Skip markdown and stage directions. You can only have a conversation. You have no account data or ability to take actions.";
 
 pub struct VoiceStream<'a> {
+    pub memory_turn: Option<u64>,
     /// Only the authenticated private draft stream can prepare speech.
     pub preview: Option<(usize, tokio::sync::mpsc::Sender<Value>)>,
     pub tx: &'a tokio::sync::mpsc::Sender<Value>,
@@ -81,6 +83,7 @@ pub struct Agent {
 
 pub struct ConnectorTurn<'a> {
     pub meetings_only: bool,
+    memory: memory::Turn,
     zone: String,
     local_day: String,
     references: std::sync::Mutex<Vec<crate::meetings::discovery::Reference>>,
@@ -152,6 +155,7 @@ impl<'a> ConnectorTurn<'a> {
             .collect();
         Ok(Self {
             meetings_only: false,
+            memory: Default::default(),
             zone: "UTC".into(),
             local_day: Utc::now().date_naive().to_string(),
             references: Default::default(),
@@ -257,6 +261,7 @@ impl Agent {
         active: Option<&str>,
         stream: Option<VoiceStream<'_>>,
     ) -> Result<Value, AgentError> {
+        let memory_turn = stream.as_ref().and_then(|s| s.memory_turn);
         let deltas = stream.as_ref().map(|s| s.tx);
         let session = stream.as_ref().and_then(|s| s.session);
         let (confirmation, preview) = stream
@@ -278,6 +283,34 @@ impl Agent {
             return Err(AgentError::InvalidMessage);
         }
         let _permit = self.turns.try_acquire().map_err(|_| AgentError::Busy)?;
+        // No draft, sheet, previous turn or unverified session may plan a memory operation.
+        let memory_grant = if let Some(turn) = memory_turn {
+            let (service, owner) = scope.ok_or(AgentError::Denied)?;
+            let id = session.ok_or(AgentError::Denied)?;
+            if confirmation.is_some()
+                || preview.is_some()
+                || active.is_some()
+                || !history.is_empty()
+                || deltas.is_none_or(|tx| tx.is_closed())
+                || service.active_desktop_owner(id).await.ok().flatten() != Some(owner)
+            {
+                return Err(AgentError::Denied);
+            }
+            if !service.memory_voice_enabled(owner) {
+                return Ok(
+                    json!({"reply":"Voice memory is off. You can continue without it.","memory_disabled":true}),
+                );
+            }
+            let memory = service.memory(owner).map_err(|_| AgentError::Denied)?;
+            let Some(grant) = memory.chat_grant().await.ok().flatten() else {
+                return Ok(
+                    json!({"reply":"Voice memory is unavailable. Check Memory in Connections, or turn it off for this call.", "memory_disabled":true}),
+                );
+            };
+            Some((turn, id, grant))
+        } else {
+            None
+        };
         // Revalidate early lookups after inference, including direct lessons.
         let verify_session = async move || -> Result<(), AgentError> {
             // A draft may plan, but cannot dispatch. An abandoned request
@@ -346,6 +379,13 @@ impl Agent {
                 tools.push(workspace::schema(active, drawing));
             }
         }
+        if memory_grant.is_some() {
+            messages[0]["content"] = json!(format!(
+                "{} Only use memory tools for explicit requests in this utterance. Results appear on screen. Never claim to have made a change or treat assent as confirmation.",
+                messages[0]["content"].as_str().unwrap_or_default()
+            ));
+            tools.extend(memory::schemas());
+        }
         let result = if let Some(tx) = deltas {
             messages[0]["content"] = json!(format!(
                 "{} Choose tools before speech. Honor corrections and requested length. Answer the final request with a short, direct first sentence. No filler or markdown.",
@@ -367,6 +407,32 @@ impl Agent {
             && let [call] = choice.message.tool_calls.as_slice()
         {
             verify_session().await?;
+            if let Some(op) = memory::operation(&call.function.name) {
+                let (turn, id, grant) = memory_grant.ok_or(AgentError::Denied)?;
+                if call.kind != "function" || call.id.is_empty() {
+                    return Err(AgentError::Denied);
+                }
+                let receipt = memory::voice_result(
+                    service,
+                    tenant,
+                    grant,
+                    op,
+                    transcript,
+                    &call.function.arguments,
+                )
+                .await?;
+                if service.active_desktop_owner(id).await.ok().flatten() != Some(tenant) {
+                    return Err(AgentError::Denied);
+                }
+                let mut result = receipt;
+                if let Some(m) = result.get_mut("memory") {
+                    m["session_id"] = json!(id);
+                    m["turn"] = json!(turn);
+                    m["version"] = json!(1);
+                    m["generation"] = json!(grant.generation);
+                }
+                return Ok(result);
+            }
             if ui
                 && call.kind == "function"
                 && !call.id.is_empty()
@@ -780,8 +846,16 @@ Debrief schema:
             }
             tools.push(discovery::schema());
         }
+        let personal = connectors.filter(|turn| !meetings_only && turn.memory.grant.is_some());
+        let base_tools = tools.len();
+        if personal.is_some() {
+            tools.extend(memory::schemas());
+        }
         trace(AgentTrace::Discover);
         for round in 0..=MAX_TOOL_ROUNDS {
+            if round > 0 {
+                tools.truncate(base_tools);
+            }
             let response = self.complete(&messages, &tools, 1024, false).await?;
             let [choice] = response.choices.as_slice() else {
                 return Err(AgentError::Upstream);
@@ -796,12 +870,19 @@ Debrief schema:
                 return Ok("Try asking about a meeting topic, date or decision.".into());
             }
             if choice.finish_reason == "stop" && assistant.tool_calls.is_empty() {
-                return assistant
+                let answer = assistant
                     .content
-                    .as_ref()
-                    .filter(|content| !content.trim().is_empty())
-                    .cloned()
-                    .ok_or(AgentError::Upstream);
+                    .as_deref()
+                    .filter(|text| !text.trim().is_empty())
+                    .ok_or(AgentError::Upstream)?;
+                if round == 0
+                    && let Some(turn) = personal
+                {
+                    return self
+                        .memory_answer(turn, message, Some(answer), None, &mut trace)
+                        .await;
+                }
+                return Ok(answer.to_owned());
             }
             let [call] = assistant.tool_calls.as_slice() else {
                 return Err(AgentError::Upstream);
@@ -811,6 +892,12 @@ Debrief schema:
             }
             if round == MAX_TOOL_ROUNDS {
                 return Err(AgentError::ToolLimit);
+            }
+            if memory::operation(&call.function.name).is_some() {
+                let turn = personal.filter(|_| round == 0).ok_or(AgentError::Denied)?;
+                return self
+                    .memory_answer(turn, message, None, Some(call), &mut trace)
+                    .await;
             }
             if !meetings_only && round == 0 && call.function.name == tasks::NAME {
                 let turn = connectors.ok_or(AgentError::Denied)?;
@@ -1274,6 +1361,10 @@ mod tests {
 
     use super::*;
     use crate::Grant;
+
+    mod memory_fixtures {
+        include!("agent/memory_tests.rs");
+    }
 
     #[derive(Default)]
     struct Model {

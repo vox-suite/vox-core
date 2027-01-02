@@ -38,6 +38,8 @@ mod kram_test;
 mod meeting_mcp;
 #[path = "connector-api/meeting_transcription.rs"]
 mod meeting_transcription;
+#[path = "connector-api/memory.rs"]
+mod memory;
 #[path = "connector-api/read_session.rs"]
 mod read_session;
 #[path = "connector-api/read_voice.rs"]
@@ -301,12 +303,26 @@ async fn load_topology(
         return Ok((tenant, None));
     };
     let mut providers = state.service.provider_availability();
+    let installed = instance(vox_core::connections::memory::MODULE).is_some();
+    providers["memory"] = json!(state.service.memory_available(tenant, installed).await?);
     if providers["fold"] == true {
         providers["fold_connected"] = state.service.fold_status(tenant).await?["connected"].clone();
     }
     let (mut modules, mut edges) =
         vox_core::module_catalog(providers, state.agent.is_some(), timeline_instance);
     for module in &mut modules {
+        if module["id"] == vox_core::connections::memory::MODULE {
+            vox_core::connections::memory::project_catalog(
+                module,
+                &storage,
+                state.service.memory_enabled(),
+            );
+            if state.agent.is_some()
+                && let Some(edge) = state.service.memory(tenant)?.chat_catalog(module).await
+            {
+                edges.push(edge);
+            }
+        }
         if module["id"] == vox_core::connections::blueprints::MODULE {
             module["available"] = json!(state.service.blueprints_enabled());
             module["instance_id"] = json!(instance(vox_core::connections::blueprints::MODULE));
@@ -396,16 +412,35 @@ async fn delete_module_link(
 
 #[derive(Deserialize)]
 struct ChatInput {
+    memory_version: Option<u16>,
+    memory_mode: Option<String>,
     #[serde(default)]
     meetings_only: bool,
     timezone: Option<String>,
     message: String,
     activity_source: Option<Uuid>,
 }
+impl ChatInput {
+    fn uses_memory(&self) -> bool {
+        self.memory_version == Some(1)
+            && self.memory_mode.as_deref() == Some("use")
+            && self.activity_source.is_none()
+            && !self.meetings_only
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VoiceMemory {
+    version: u8,
+    finalized: bool,
+    turn: u64,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct VoiceTurn {
+    memory: Option<VoiceMemory>,
     #[serde(default)]
     workspace_v1: bool,
     blueprint: Option<vox_core::agent::blueprint::Context>,
@@ -522,6 +557,11 @@ async fn voice_reply(
     }
     let (turn, owner, lookup_ms, early, drafts, prepared) =
         read_voice::receive(&state, &headers, request, None).await?;
+    if turn.memory.is_some()
+        && (!turn.accepts_memory(owner, &headers) || early.is_some() || prepared.is_some())
+    {
+        return Err(ApiError(StatusCode::FORBIDDEN, "voice_memory_denied"));
+    }
     let scope = owner.map(|tenant| (state.service.as_ref(), tenant));
     // Keep the legacy JSON contract for phone, drawings, and older Bridges.
     if turn.blueprint.is_none()
@@ -1026,6 +1066,9 @@ async fn agent_chat(
     ))?;
     let mut connectors = ConnectorTurn::new(&state.service, tenant, input.activity_source).await?;
     connectors.meetings_only = input.meetings_only;
+    if input.uses_memory() {
+        connectors.enable_chat_memory().await;
+    }
     if let Some(zone) = input.timezone {
         let day = state.service.meeting_local_day(&zone).await?;
         connectors.set_clock(zone, day);
@@ -1041,9 +1084,9 @@ async fn agent_chat(
         )
         .await
         .map_err(agent_error)?;
-    Ok(Json(
-        json!({ "reply": reply, "references": connectors.references() }),
-    ))
+    let mut result = json!({ "reply": reply, "references": connectors.references() });
+    connectors.attach_memory_result(&mut result);
+    Ok(Json(result))
 }
 
 fn agent_error(err: AgentError) -> ApiError {
@@ -1316,6 +1359,7 @@ async fn no_store(mut response: Response) -> Response {
 
 fn app(state: AppState) -> Router {
     Router::new()
+        .nest("/v1/connector-accounts/memory", memory::routes())
         .route("/health/ready", get(ready))
         .route("/v1/connector-accounts/kram", post(record_kram))
         .route(
@@ -1610,6 +1654,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     storage.provision(&github::manifest()).await?;
     storage.provision(&devrev::manifest()).await?;
     let mut service = ConnectionService::new(storage, &key, spotify, playstation)?;
+    if env::var("VOX_MEMORY_ENABLED").as_deref() == Ok("1") {
+        service = service.enable_memory().await?;
+        if agent.is_some() && env::var("VOX_MEMORY_CHAT_ENABLED").as_deref() == Ok("1") {
+            service = service.with_memory_chat();
+            if let Some(ids) = env::var_os("VOX_MEMORY_PILOT_ACCOUNTS") {
+                service = service
+                    .with_memory_pilot(ids.to_str().ok_or("Invalid memory pilot configuration")?)?;
+            }
+            if env::var("VOX_MEMORY_VOICE_ENABLED").as_deref() == Ok("1") {
+                service = service.with_memory_voice();
+            }
+        }
+    }
     if let Ok(public) = env::var("VOX_KRAM_PUBLIC_KEY")
         && !public.trim().is_empty()
     {
@@ -1623,6 +1680,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .with_more_providers(google, gmail, devrev)
             .with_activity_providers(github::Client::new()?, steam),
     );
+    service.watch_memory_pilot();
     service.watch_task_effort();
     tokio::spawn(Arc::clone(&service).poll_fold());
     tokio::spawn(Arc::clone(&service).poll_daily_connectors());

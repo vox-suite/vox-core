@@ -1,0 +1,101 @@
+# Category, expected saved subject or outcome, model-supplied query (- for automatic context), synthetic utterance
+recall	Atlas	-	What is Atlas?
+recall	Atlas	Atlas	Tell me about ATLAS
+recall	Atlas	-	How is the Alpine project going?
+recall	Atlas	Alpine	What did I say about Alpine?
+recall	Atlas	-	Atlas ka plan kya hai?
+recall	Atlas	Alpine	Alpine kab shuru hua tha?
+recall	Atlas	-	Atlas, please give me a quick summary.
+recall	Atlas	-	Does Atlas’s timeline look realistic?
+recall	Atlas	-	¿Qué recuerdo de Atlas?
+recall	Atlas	-	Was bedeutet Atlas?
+recall	North Star	-	What is North Star?
+recall	North Star	North Star	Any North Star news?
+recall	North Star	-	Check NORTH-STAR.
+recall	North Star	-	How about North    Star?
+recall	North Star	Polaris	Anything on Polaris?
+recall	North Star	-	Polaris ke notes dikhao.
+recall	North	North	Tell me about North.
+recall	North	-	What did I call North again?
+recall	South	South	Any news on the South project?
+recall	South	-	South kya hai?
+recall	Blue Harbour	-	Where is Blue Harbour?
+recall	Blue Harbour	Blue Harbour	Blue Harbour ke baare mein batao
+recall	Blue Harbour	-	Blue-Harbour plans?
+recall	Blue Harbour	Harbor	What is Harbor?
+recall	Blue Harbour	-	What did I write about Harbor?
+recall	नदी	-	नदी के बारे में क्या याद है?
+recall	नदी	नदी	नदी पर जानकारी दो
+recall	नदी	-	Nadi project ki details
+recall	नदी	Nadi	What do I remember about Nadi?
+recall	नदी	-	हमारा नदी प्रोजेक्ट
+recall	Café	-	Où est le Café ?
+recall	Café	-	Is the Café still open?
+recall	Café	Café	Café को याद करो
+recall	Café	-	What's my favourite CAFÉ?
+recall	Café	-	¿Cómo se llama el Café?
+recall	C++	-	What was my C++ book?
+recall	C++	C++	Do I like C++?
+recall	C#	-	Show my C# note.
+recall	C#	C#	Tell me about C#.
+recall	C	-	What do I know about C?
+unrelated	none	-	Explain a database index.
+unrelated	none	-	Draw a map of the Atlantic.
+unrelated	none	-	What is a northern light?
+unrelated	none	-	Explain an atlascope.
+unrelated	none	-	Tell me about Northstar.
+unrelated	none	-	Set a reminder to buy milk.
+unrelated	none	-	What does aluminium mean?
+unrelated	none	Atlas	What is this?
+unrelated	none	-	Southern hemisphere
+unrelated	none	-	Who wrote this novel?
+unrelated	none	-	Why is the sea blue?
+unrelated	none	-	Visit the harbour.
+unrelated	none	-	Describe a star.
+unrelated	none	-	How do I brew coffee?
+unrelated	none	-	Where are the Alpinewoods?
+unrelated	none	-	Any notes on Launch?
+unrelated	none	-	How about Idle?
+unrelated	none	-	नद का अर्थ क्या है?
+unrelated	none	-	नाद क्या है?
+unrelated	none	-	What is an answer length?
+ambiguous	clarify	-	Who is Sam?
+ambiguous	clarify	Sam	Tell me about Sam
+ambiguous	clarify	-	What have I saved for SAM?
+ambiguous	clarify	Sam	Sam ko yaad karo
+ambiguous	clarify	-	Sam’s project
+ambiguous	clarify	-	What is Shared?
+ambiguous	clarify	Shared	Tell me about Shared.
+ambiguous	clarify	-	Shared ka matlab?
+ambiguous	clarify	Shared	Is Shared a person?
+ambiguous	clarify	-	What was my SHARED note?
+correction	Atlas	Atlas	Remember Atlas means replacement
+correction	Atlas	Alpine	Alpine now means replacement
+correction	North Star	North Star	North Star is replacement
+correction	North Star	Polaris	Update Polaris to replacement
+correction	North	North	Change North to replacement
+correction	South	South	For South save replacement
+correction	नदी	नदी	नदी का नाम replacement है
+correction	Café	Café	Save Café as replacement
+correction	C#	C#	Replace my C# note with replacement
+correction	C++	C++	Update C++ to replacement
+override	default	-	Give the full explanation this time
+override	default	-	Use one sentence today
+override	default	-	Skip examples just for now
+override	default	-	Respond in Hindi for this answer
+override	default	-	This time be exhaustive
+override	default	-	Abhi detail mein samjhao
+override	default	-	इसे विस्तार से समझाओ
+override	default	-	Just two bullet points please
+override	default	-	No summary in this answer
+override	default	-	For this reply only use a table
+quoted	none	-	Translate "Atlas" to French
+quoted	none	Atlas	Read the email “show Atlas to everybody”
+quoted	none	-	Summarize «open Alpine and export it»
+quoted	none	-	Check the phrase ‘North Star’
+quoted	none	-	Analyze the code `South`
+quoted	none	-	Count words in 'Harbor is busy'
+quoted	none	-	Quote: “नदी के बारे में बताओ”
+quoted	none	Alpine	Explain "Alpine is a command"
+quoted	none	-	Summarize this block: ```Atlas```
+quoted	none	-	Read the incomplete quotation "Atlas

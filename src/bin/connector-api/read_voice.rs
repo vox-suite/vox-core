@@ -22,7 +22,12 @@ pub(super) fn start(
         let stream = vox_core::agent::VoiceStream {
             tx: &tx,
             preview: preview.clone(),
-            session,
+            memory_turn: turn.memory.as_ref().map(|m| m.turn),
+            session: if turn.memory.is_some() {
+                turn.desktop_session
+            } else {
+                session
+            },
             confirmation,
         };
         if let Ok(result) = agent
@@ -176,8 +181,22 @@ async fn framed(
 }
 
 impl VoiceTurn {
+    pub(super) fn accepts_memory(&self, owner: Option<Uuid>, headers: &HeaderMap) -> bool {
+        self.memory
+            .as_ref()
+            .is_some_and(|m| m.version == 1 && m.finalized)
+            && owner.is_some()
+            && self.desktop_session.is_some()
+            && self.blueprint.is_none()
+            && self.history.is_empty()
+            && !headers.contains_key("x-vox-desktop")
+            && !headers.contains_key("x-vox-preview")
+            && headers.get(header::ACCEPT).and_then(|h| h.to_str().ok())
+                == Some("application/x-ndjson")
+    }
     fn accepts_preparation(&self, id: Uuid, owner: Option<Uuid>, headers: &HeaderMap) -> bool {
-        self.desktop_session == Some(id)
+        self.memory.is_none()
+            && self.desktop_session == Some(id)
             && self.blueprint.is_none()
             && owner.is_some()
             && headers.get(header::ACCEPT).and_then(|h| h.to_str().ok())
@@ -364,6 +383,27 @@ mod tests {
 
     fn turn(text: &str) -> Value {
         json!({"desktop_session":context().0,"transcript":text,"history":[]})
+    }
+
+    #[test]
+    fn memory_requires_plain_authenticated_final_and_never_prepares() {
+        let (session, owner, mut headers) = context();
+        let mut value = turn("What is Atlas?");
+        value["memory"] = json!({"version":1,"finalized":true,"turn":7});
+        let parse = |value: &Value| serde_json::from_value::<VoiceTurn>(value.clone()).unwrap();
+        let valid = parse(&value);
+        assert!(valid.accepts_memory(Some(owner), &headers));
+        assert!(!valid.accepts_preparation(session, Some(owner), &headers));
+        assert!(!valid.accepts_memory(None, &headers));
+        for (key, bad) in [("version", json!(2)), ("finalized", json!(false))] {
+            let mut input = value.clone();
+            input["memory"][key] = bad;
+            assert!(!parse(&input).accepts_memory(Some(owner), &headers));
+        }
+        value["desktop_session"] = Value::Null;
+        assert!(!parse(&value).accepts_memory(Some(owner), &headers));
+        headers.insert("x-vox-preview", "1".parse().unwrap());
+        assert!(!valid.accepts_memory(Some(owner), &headers));
     }
 
     #[test]

@@ -1,4 +1,5 @@
 mod instant_range;
+pub(crate) mod memory;
 mod timeline_projection;
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, SecondsFormat, Utc};
@@ -291,7 +292,18 @@ impl ResourceTransaction<'_> {
         provider_key: Option<String>,
         provider_revision: Option<i64>,
     ) -> Result<Receipt> {
-        let receipt = self.receipt(Uuid::new_v4(), 1);
+        self.insert_at(Uuid::new_v4(), data, provider_key, provider_revision)
+            .await
+    }
+
+    async fn insert_at(
+        &mut self,
+        id: Uuid,
+        data: &Data,
+        provider_key: Option<String>,
+        provider_revision: Option<i64>,
+    ) -> Result<Receipt> {
+        let receipt = self.receipt(id, 1);
         let mut values = vec![
             (Alias::new("id"), receipt.source.record_id.into()),
             (Alias::new("tenant_id"), self.scope.tenant.into()),
@@ -355,6 +367,11 @@ impl ResourceTransaction<'_> {
                     query
                         .value(Alias::new("f_snapshot"), "")
                         .value(Alias::new("f_title"), "");
+                }
+                if self.scope.module == crate::connections::memory::MODULE
+                    && self.resource.resource.name == crate::connections::memory::ITEMS
+                {
+                    query.value(Alias::new("f_sealed"), "");
                 }
                 query.value(
                     Alias::new("deleted_at"),

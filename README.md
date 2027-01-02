@@ -56,6 +56,10 @@ Desktop reads the authenticated `GET /v1/connector-accounts/topology` endpoint f
 
 Set `VOX_AGENT_MODEL` and its server-side provider key (`GEMINI_API_KEY` for Gemini or `OPENAI_API_KEY` for OpenAI) to enable the Vox Agent text entry point and its Orchestrator edge. Agent discovers the connector functions permitted by the saved contract. Selecting a GitHub account enables its activity projection. Selecting Spotify enables a date-range query whose results Core displays directly.
 
+## Personal memory
+
+[Personal memory](docs/personal-memory.md) lets owners manage saved preferences and notes in Connections on desktop and under Library → Connections on Android. Set `VOX_MEMORY_ENABLED=1` to enable setup and writes. General text chat also needs a configured agent, `VOX_MEMORY_CHAT_ENABLED=1` and the owner’s permission. Signed-in app calls additionally require `VOX_MEMORY_VOICE_ENABLED=1` and permission for each call. Spoken recall displays the saved detail on screen. Set `VOX_MEMORY_PILOT_ACCOUNTS` to invited account UUIDs for a controlled pilot. An empty list pauses agent access. Unsetting the variable removes the cohort restriction. Existing owners can still review or erase memories after the feature flag is turned off.
+
 ## Calendar, Gmail, and DevRev accounts
 
 Google Calendar pages through the primary calendar's sync window. A cancellation withdraws the linked Timeline entry, and a later confirmation restores it. Gmail pages through message metadata on the first sync, then uses mailbox history to refresh changed messages. Both connectors resume interrupted pages using an account-scoped checkpoint. Configure the Google OAuth application with the redirect

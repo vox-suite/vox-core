@@ -55,7 +55,13 @@ impl ConnectionService {
     }
 
     pub async fn storage_edges(&self, tenant: Uuid) -> Result<Vec<crate::policy::TopologyEdge>> {
-        Ok(self.storage.storage_edges(tenant).await?)
+        let mut edges = self.storage.storage_edges(tenant).await?;
+        if !self.memory_enabled() {
+            for edge in &mut edges {
+                edge.restrict_to_cleanup(super::memory::MODULE, super::memory::ITEMS);
+            }
+        }
+        Ok(edges)
     }
 
     pub fn provider_availability(&self) -> serde_json::Value {

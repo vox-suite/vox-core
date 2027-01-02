@@ -103,6 +103,7 @@ static CATALOG: LazyLock<Vec<ModuleSpec>> = LazyLock::new(|| {
         crate::finance::spec(),
         crate::meetings::spec(),
         crate::tasks::spec(),
+        crate::connections::memory::spec(),
         crate::kram::spec(),
         crate::connections::blueprints::spec(),
         crate::home::spec(),
@@ -147,6 +148,7 @@ pub fn module_catalog(
     let mut edges = Vec::new();
     let descriptors = catalog()
         .iter()
+        .filter(|spec| spec.id != crate::connections::memory::MODULE || providers["memory"] == true)
         .map(|spec| {
             if enabled(spec)
                 && (spec.id != crate::connections::fold::MODULE
@@ -201,6 +203,7 @@ pub fn module_catalog(
             } else if matches!(
                 spec.id.as_str(),
                 crate::tasks::MODULE
+                    | crate::connections::memory::MODULE
                     | crate::kram::MODULE
                     | crate::connections::blueprints::MODULE
                     | crate::home::MODULE
