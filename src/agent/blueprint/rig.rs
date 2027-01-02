@@ -250,11 +250,18 @@ mod tests {
     // Replay the exact, redacted output of a live planner through the same
     // normalization and tutor validation as an incoming request.
     #[test]
-    #[ignore = "Set VOX_RIG_PLAN to a local JSON lesson and VOX_RIG_OUTPUT to a fresh file"]
     fn replay_plan() {
         let mut ctx = context();
         ctx.tutor = true;
-        let bytes = std::fs::read(std::env::var("VOX_RIG_PLAN").unwrap()).unwrap();
+        let bytes = match std::env::var_os("VOX_RIG_PLAN") {
+            Some(path) => std::fs::read(path).unwrap(),
+            None => serde_json::to_vec(&json!({"assembly":{
+                "label":"Pump", "note":"Watch the driver and the outlet.",
+                "parts":[["piston","Driver",52,"liquid","The driver creates pressure."],
+                         ["duct","Outlet",40,"liquid","The outlet carries water."]]
+            }}))
+            .unwrap(),
+        };
         let mut plan: super::super::Lesson =
             decode(std::str::from_utf8(&bytes).unwrap(), &ctx).unwrap();
         assert!(expand(
@@ -262,7 +269,11 @@ mod tests {
             plan.steps.iter_mut().filter_map(|s| s.scene.as_mut())
         ));
         let result = super::super::tutor_response(&ctx, plan).unwrap();
-        let writer = std::fs::File::create_new(std::env::var("VOX_RIG_OUTPUT").unwrap()).unwrap();
-        serde_json::to_writer(writer, &result["blueprint"]["operations"]).unwrap();
+        let ops = result["blueprint"]["operations"].as_array().unwrap();
+        assert!(!ops.is_empty());
+        if let Some(path) = std::env::var_os("VOX_RIG_OUTPUT") {
+            let writer = std::fs::File::create_new(path).unwrap();
+            serde_json::to_writer(writer, ops).unwrap();
+        }
     }
 }

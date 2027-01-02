@@ -16,7 +16,7 @@ On clients advertising scene_v1, motion_v1 and rig_v1, Core accepts a single obj
 
 Core validates the plan and creates independently restorable steps before sending them. Desktop validates each scene again. Only the selected scene is included in a later prompt. No generated code executes. A malformed response can use the existing single correction attempt. The validators check structure, bounds and referential integrity. Physical accuracy still needs evaluation. Keep old scenes readable. Deploy Core before a desktop build that advertises the new capability.
 
-Use the ignored replay_plan test with VOX_RIG_PLAN pointing at a redacted local JSON lesson and VOX_RIG_OUTPUT pointing at a new file to exercise the Core expansion without calling any providers. Desktop tests cover reverse seeks, incomplete timings, explicit focus, voice handoff, theme changes, ink alignment and restoration.
+Use the replay_plan test with VOX_RIG_PLAN pointing at a redacted local JSON lesson and VOX_RIG_OUTPUT pointing at a new file to exercise the Core expansion without calling any providers. Desktop tests cover reverse seeks, incomplete timings, explicit focus, voice handoff, theme changes, ink alignment and restoration.
 
 ## Design references
 

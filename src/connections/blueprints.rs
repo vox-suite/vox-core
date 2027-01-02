@@ -460,7 +460,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires isolated Postgres and loopback s3rver with vox-test bucket"]
+    #[ignore = "requires isolated Postgres, optionally a loopback S3 fixture"]
     async fn private_sheet_roundtrip() {
         let mut storage = StorageHost::connect(
             &env::var("VOX_TEST_ADMIN_URL").unwrap(),
@@ -468,18 +468,25 @@ mod tests {
         )
         .await
         .unwrap();
-        let endpoint = env::var("VOX_TEST_S3_ENDPOINT").unwrap();
-        assert!(endpoint.starts_with("http://127.0.0.1:"));
-        let objects = object_store::aws::AmazonS3Builder::new()
-            .with_bucket_name("vox-test")
-            .with_access_key_id("S3RVER")
-            .with_secret_access_key("S3RVER")
-            .with_region("us-east-1")
-            .with_allow_http(true)
-            .with_endpoint(endpoint)
-            .build()
-            .unwrap();
-        storage.enable_blueprints(Arc::new(objects)).await.unwrap();
+        let objects: Arc<dyn ObjectStore> = match env::var("VOX_TEST_S3_ENDPOINT") {
+            Ok(endpoint) => {
+                assert!(endpoint.starts_with("http://127.0.0.1:"));
+                Arc::new(
+                    object_store::aws::AmazonS3Builder::new()
+                        .with_bucket_name("vox-test")
+                        .with_access_key_id("S3RVER")
+                        .with_secret_access_key("S3RVER")
+                        .with_region("us-east-1")
+                        .with_allow_http(true)
+                        .with_endpoint(endpoint)
+                        .build()
+                        .unwrap(),
+                )
+            }
+            Err(env::VarError::NotPresent) => Arc::new(object_store::memory::InMemory::new()),
+            Err(e) => panic!("{e}"),
+        };
+        storage.enable_blueprints(objects).await.unwrap();
         let service = ConnectionService::new(storage, &[3; 32], None, None).unwrap();
         let owner = Uuid::new_v4();
         let other = Uuid::new_v4();
