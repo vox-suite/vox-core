@@ -2,6 +2,7 @@ pub mod blueprint;
 mod discovery;
 pub mod recap;
 mod tasks;
+mod voice_stream;
 mod workspace;
 use crate::connections::agent_identity::AgentIdentity;
 use std::{env, sync::Arc, time::Duration};
@@ -229,6 +230,20 @@ impl Agent {
         ui: bool,
         active: Option<&str>,
     ) -> Result<Value, AgentError> {
+        self.voice_stream(identity, history, transcript, scope, ui, active, None)
+            .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn voice_stream(
+        &self,
+        identity: &AgentIdentity,
+        history: &[VoiceExchange],
+        transcript: &str,
+        scope: Option<(&ConnectionService, Uuid)>,
+        ui: bool,
+        active: Option<&str>,
+        deltas: Option<&tokio::sync::mpsc::Sender<Value>>,
+    ) -> Result<Value, AgentError> {
         let drawing = scope.is_some_and(|(s, _)| s.blueprints_enabled());
         authorize_dispatch(&Rule::agent_dispatch())?;
         let valid = |text: &str| !text.trim().is_empty() && text.len() <= MAX_MESSAGE_BYTES;
@@ -271,7 +286,16 @@ impl Agent {
                 tools.push(workspace::schema(active, drawing));
             }
         }
-        let result = self.complete(&messages, &tools, 1024, false).await?;
+        let result = if let Some(tx) = deltas {
+            messages[0]["content"] = json!(format!(
+                "{} Start with a short, direct spoken sentence. Default to two sentences unless asked for detail. No markdown.",
+                messages[0]["content"].as_str().unwrap_or_default()
+            ));
+            self.completion(&messages, &tools, 1024, false, Some(tx))
+                .await?
+        } else {
+            self.complete(&messages, &tools, 1024, false).await?
+        };
         let [choice] = result.choices.as_slice() else {
             return Err(AgentError::Upstream);
         };
@@ -775,6 +799,18 @@ Debrief schema:
         max_tokens: u16,
         json_output: bool,
     ) -> Result<Completion, AgentError> {
+        self.completion(messages, tools, max_tokens, json_output, None)
+            .await
+    }
+
+    async fn completion(
+        &self,
+        messages: &[Value],
+        tools: &[Value],
+        max_tokens: u16,
+        json_output: bool,
+        deltas: Option<&tokio::sync::mpsc::Sender<Value>>,
+    ) -> Result<Completion, AgentError> {
         let model_rule = Rule::service("orchestrator", "model").ok_or(AgentError::Denied)?;
         authorize_dispatch(&model_rule)?;
         let mut request = json!({
@@ -806,6 +842,9 @@ Debrief schema:
                 request["parallel_tool_calls"] = false.into();
             }
         }
+        if deltas.is_some() {
+            request["stream"] = true.into();
+        }
         let mut response = self
             .client
             .post(&self.url)
@@ -815,6 +854,15 @@ Debrief schema:
             .await
             .and_then(reqwest::Response::error_for_status)
             .map_err(|_| AgentError::Upstream)?;
+        if let Some(tx) = deltas
+            && response
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|s| s.starts_with("text/event-stream"))
+        {
+            return voice_stream::read(response, tx).await;
+        }
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|_| AgentError::Upstream)? {
             if body.len() + chunk.len() > MAX_RESPONSE_BYTES {

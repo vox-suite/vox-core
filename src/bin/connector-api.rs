@@ -504,7 +504,7 @@ async fn voice_reply(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     Json(turn): Json<VoiceTurn>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Response, ApiError> {
     require_bridge(&headers)?;
     let agent = state.agent.as_ref().ok_or(ApiError(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -518,6 +518,40 @@ async fn voice_reply(
             .map(|tenant| (state.service.as_ref(), tenant)),
         None => None,
     };
+    // Keep the legacy JSON contract for phone, drawings, and older Bridges.
+    if turn.blueprint.is_none()
+        && headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()) == Some("application/x-ndjson")
+        && let Some((_, tenant)) = scope
+    {
+        let (tx, rx) = tokio::sync::mpsc::channel::<serde_json::Value>(16);
+        let agent = agent.clone();
+        let service = state.service.clone();
+        tokio::spawn(async move {
+            let result = agent
+                .voice_stream(
+                    &turn.identity,
+                    &turn.history,
+                    &turn.transcript,
+                    Some((&service, tenant)),
+                    turn.workspace_v1,
+                    None,
+                    Some(&tx),
+                )
+                .await;
+            if let Ok(result) = result {
+                let _ = tx.send(json!({"result":result})).await;
+            }
+        });
+        let frames = futures_util::stream::unfold(rx, |mut rx| async move {
+            let line = format!("{}\n", rx.recv().await?);
+            Some((Ok::<_, std::convert::Infallible>(line), rx))
+        });
+        return Ok((
+            [(header::CONTENT_TYPE, "application/x-ndjson")],
+            axum::body::Body::from_stream(frames),
+        )
+            .into_response());
+    }
     if turn.workspace_v1 && scope.is_some() {
         let reply = agent
             .voice_action(
@@ -531,7 +565,7 @@ async fn voice_reply(
             .await
             .map_err(agent_error)?;
         if !reply.is_null() {
-            return Ok(Json(reply));
+            return Ok(Json(reply).into_response());
         }
     }
     if let Some(context) = turn.blueprint {
@@ -541,14 +575,14 @@ async fn voice_reply(
         return agent
             .blueprint_reply(&turn.transcript, context)
             .await
-            .map(Json)
+            .map(|v| Json(v).into_response())
             .map_err(agent_error);
     }
     let reply = agent
         .scoped_voice_reply(&turn.identity, &turn.history, &turn.transcript, scope)
         .await
         .map_err(agent_error)?;
-    Ok(Json(json!({"reply":reply})))
+    Ok(Json(json!({"reply":reply})).into_response())
 }
 
 #[derive(serde::Deserialize)]
