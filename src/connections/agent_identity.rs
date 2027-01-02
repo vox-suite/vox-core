@@ -30,6 +30,7 @@ pub enum Voice {
     AaiBuford,
     AaiTitus,
     AaiGregorio,
+    AaiMontgomery,
 }
 
 impl Default for AgentIdentity {
@@ -37,7 +38,7 @@ impl Default for AgentIdentity {
         Self {
             name: "Vox".into(),
             persona: Persona::CalmColleague,
-            voice: Voice::AaiKyla,
+            voice: Voice::AaiMontgomery,
         }
     }
 }
@@ -157,15 +158,16 @@ impl ConnectionService {
 mod tests {
     use super::*;
     #[test]
-    fn gregorio_round_trips_through_saved_voice_identity() {
-        let data =
-            serde_json::json!({"name":"Vox","persona":"calm_colleague","voice":"aai-gregorio"});
-        let identity: AgentIdentity = serde_json::from_value(data.clone()).unwrap();
-        assert!(identity.valid());
-        assert_eq!(serde_json::to_value(identity).unwrap(), data);
+    fn speaking_voices_round_trip_through_saved_identity() {
+        for voice in ["aai-kyla", "aai-gregorio", "aai-montgomery"] {
+            let data = serde_json::json!({"name":"Vox","persona":"calm_colleague","voice":voice});
+            let identity: AgentIdentity = serde_json::from_value(data.clone()).unwrap();
+            assert!(identity.valid());
+            assert_eq!(serde_json::to_value(identity).unwrap(), data);
+        }
         assert_eq!(
             serde_json::to_value(AgentIdentity::default()).unwrap()["voice"],
-            "aai-kyla"
+            "aai-montgomery"
         );
     }
 }

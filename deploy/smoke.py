@@ -91,6 +91,7 @@ def verify(core, bridge, test_fixtures):
         connected = json.loads(request(redeem, headers=service, data=claim))
         assert connected["session_id"] == issued["session_id"]
         assert connected["identity"]["name"] == "Vox"
+        assert connected["identity"]["voice"] == "aai-montgomery"
         request(redeem, 401, headers=service, data=claim)
         accounts = json.loads(request(accounts_api, headers=user))
         assert accounts == {
