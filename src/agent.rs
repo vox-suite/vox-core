@@ -344,7 +344,7 @@ impl Agent {
         }
         let result = if let Some(tx) = deltas {
             messages[0]["content"] = json!(format!(
-                "{} Choose tools before speech. Honor corrections and requested length. Answer only the final request, briefly and without markdown.",
+                "{} Choose tools before speech. Honor corrections and requested length. Answer the final request with a short, direct first sentence. No filler or markdown.",
                 messages[0]["content"].as_str().unwrap_or_default()
             ));
             voice_stream::while_connected(
