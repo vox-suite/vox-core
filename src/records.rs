@@ -33,6 +33,35 @@ struct Stored {
 }
 
 impl ScopedStorage {
+    // Never select the compressed drawing or conversation for a library listing.
+    pub(crate) async fn blueprint_headers(&self) -> Result<Vec<serde_json::Value>> {
+        if self.module != crate::connections::blueprints::MODULE {
+            return Err(StorageError::Denied);
+        }
+        let store = self.resource("sheets", Operation::Read).await?;
+        let mut query = store.select();
+        query
+            .clear_selects()
+            .columns(["id", "f_title", "updated_at"].map(Alias::new))
+            .and_where(Expr::col(Alias::new("deleted_at")).is_null())
+            .order_by(Alias::new("updated_at"), Order::Desc);
+        let rows = store
+            .tx
+            .query_all(DbBackend::Postgres.build(&query))
+            .await
+            .map_err(backend)?;
+        store.tx.commit().await.map_err(backend)?;
+        rows.iter()
+            .map(|row| {
+                Ok(serde_json::json!({
+                    "id":column::<Uuid>(row,"id")?,
+                    "title":column::<String>(row,"f_title")?,
+                    "updated":column::<DateTime<Utc>>(row,"updated_at")?
+                }))
+            })
+            .collect()
+    }
+
     pub(crate) async fn read_bound(
         &self,
         resource: &str,

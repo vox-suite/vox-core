@@ -40,6 +40,37 @@ def verify(core, bridge, test_fixtures):
         request(accounts_api, 401, headers={"Authorization": "Bearer anonymous"})
         user = {"Authorization": "Bearer fixture-user"}
         other_user = {"Authorization": "Bearer other-fixture-user"}
+        sheets = f"{accounts_api}/blueprints"
+        request(sheets, 401)
+        doc = {
+            "drawing": {"title": "Practice", "steps": [
+                {"id": "s1", "label": "Diagram", "x": 0, "y": 0,
+                 "sketch": [[[1, 2], [9, 8]]], "scene": [["circle", 100, 90, 22]]}
+            ], "links": []},
+            "answers": [],
+            "messages": [{"from": "user" if i % 2 == 0 else "vox", "text": f"Line {i}"} for i in range(102)],
+        }
+        position = {"selected": "s1", "index": 0, "offset": 31.5}
+
+        def save_sheet(expected=200, **fields):
+            return request(sheets, expected, data=json.dumps({
+                "operation_id": str(uuid.uuid4()), "revision": 0,
+                "document": dict(doc, resume=position), **fields
+            }).encode(), headers={**user, "Content-Type": "application/json"})
+
+        saved = json.loads(save_sheet())
+        path = sheets + "/" + saved["id"]
+        assert json.loads(request(sheets, headers=user))["sheets"][0]["id"] == saved["id"]
+        assert json.loads(request(sheets, headers=other_user))["sheets"] == []
+        request(path, 404, headers=other_user)
+        restored = json.loads(request(path, headers=user))
+        assert restored["document"] == doc and restored["resume"] == position
+        doc["messages"].append({"from": "user", "text": "Continue on this phone"})
+        updated = json.loads(save_sheet(**saved))
+        assert updated["revision"] > saved["revision"]
+        doc["messages"].append({"from": "user", "text": "Stale edit"})
+        save_sheet(409, **saved)
+        assert json.loads(request(path, headers=user))["document"]["messages"][-1]["text"] == "Continue on this phone"
         desktop = f"{core}/v1/me/desktop-voice/sessions"
         redeem = f"{core}/internal/voice/desktop"
         request(desktop, 401, method="POST")

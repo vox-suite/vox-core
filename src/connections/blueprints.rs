@@ -2,6 +2,7 @@
 //! can name the object to read. The model has no storage capability.
 use super::ConnectionService;
 use crate::{ScopedStorage, StorageHost, backend, stmt};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use sea_orm::{ConnectionTrait, TransactionTrait};
@@ -99,19 +100,29 @@ pub fn spec() -> ModuleSpec {
     spec.functions = &FUNCTIONS;
     spec
 }
+pub(crate) enum Snapshots {
+    Postgres,
+    Bucket(Arc<dyn ObjectStore>),
+}
 impl StorageHost {
+    pub async fn enable_database_blueprints(&mut self) -> Result<()> {
+        self.provision(&spec().manifest()).await?;
+        self.blueprint_objects = Some(Snapshots::Postgres);
+        Ok(())
+    }
+
     pub async fn enable_blueprints(&mut self, objects: Arc<dyn ObjectStore>) -> Result<()> {
         self.provision(&spec().manifest()).await?;
-        self.blueprint_objects = Some(objects);
+        self.blueprint_objects = Some(Snapshots::Bucket(objects));
         Ok(())
     }
     async fn blueprint_scope<F: ModuleFunction>(
         &self,
         tenant: Uuid,
-    ) -> Result<(ScopedStorage, &dyn ObjectStore)> {
+    ) -> Result<(ScopedStorage, &Snapshots)> {
         let objects = self
             .blueprint_objects
-            .as_deref()
+            .as_ref()
             .ok_or(StorageError::Backend)?;
         crate::modules::spec(MODULE)
             .ok_or(StorageError::NotFound)?
@@ -165,6 +176,18 @@ struct Document {
     drawing: Drawing,
     answers: Vec<(String, Submission)>,
     messages: Vec<Message>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resume: Option<Resume>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Resume {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selected: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    index: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    offset: Option<f64>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -199,7 +222,6 @@ impl Document {
             || d.title.contains('\0')
             || d.steps.len() > 2048
             || d.links.len() > 80
-            || self.messages.len() > 80
             || self.messages.iter().any(|m| {
                 !matches!(m.from.as_str(), "user" | "vox") || m.text.encode_utf16().count() > 4096
             })
@@ -224,6 +246,16 @@ impl Document {
             {
                 return Err(invalid());
             }
+        }
+        if let Some(r) = &self.resume
+            && (r
+                .selected
+                .as_ref()
+                .is_some_and(|id| !steps.contains_key(id.as_str()))
+                || r.index.is_some_and(|i| usize::from(i) >= d.steps.len())
+                || r.offset.is_some_and(|x| !(0.0..=1e9).contains(&x)))
+        {
+            return Err(invalid());
         }
         for link in &d.links {
             for key in ["from", "to"] {
@@ -292,6 +324,44 @@ fn path(tenant: Uuid, hash: &str) -> Result<Path> {
     }
     Ok(Path::from(format!("blueprints/{tenant}/v1/{hash}.json.gz")))
 }
+// Existing S3 references are plain SHA-256 strings. An inline payload
+// shares the title and revision's atomic, tenant-scoped Postgres write.
+impl Snapshots {
+    async fn encode(&self, tenant: Uuid, hash: String, bytes: Vec<u8>) -> Result<String> {
+        match self {
+            Self::Postgres => Ok(format!("gz1:{hash}:{}", STANDARD.encode(bytes))),
+            Self::Bucket(objects) => {
+                objects
+                    .put(&path(tenant, &hash)?, bytes.into())
+                    .await
+                    .map_err(|_| StorageError::Backend)?;
+                Ok(hash)
+            }
+        }
+    }
+    async fn load(&self, tenant: Uuid, reference: &str) -> Result<Document> {
+        if let Some((hash, payload)) = inline(reference) {
+            if payload.len() > (MAX_BYTES + 65536).div_ceil(3) * 4 {
+                return Err(StorageError::Backend);
+            }
+            return decompress(
+                &STANDARD
+                    .decode(payload)
+                    .map_err(|_| StorageError::Backend)?,
+                hash,
+            );
+        }
+        match self {
+            Self::Bucket(objects) => read(objects.as_ref(), tenant, reference).await,
+            Self::Postgres => Err(StorageError::Backend),
+        }
+    }
+}
+
+fn inline(reference: &str) -> Option<(&str, &str)> {
+    reference.strip_prefix("gz1:")?.split_once(':')
+}
+
 async fn read(objects: &dyn ObjectStore, tenant: Uuid, hash: &str) -> Result<Document> {
     let result = objects
         .get(&path(tenant, hash)?)
@@ -301,8 +371,11 @@ async fn read(objects: &dyn ObjectStore, tenant: Uuid, hash: &str) -> Result<Doc
         return Err(StorageError::Backend);
     }
     let data = result.bytes().await.map_err(|_| StorageError::Backend)?;
+    decompress(&data, hash)
+}
+fn decompress(data: &[u8], hash: &str) -> Result<Document> {
     let mut bytes = Vec::new();
-    GzDecoder::new(&data[..])
+    GzDecoder::new(data)
         .take(MAX_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| StorageError::Backend)?;
@@ -317,30 +390,21 @@ impl ConnectionService {
     }
     pub async fn saved_sheets(&self, tenant: Uuid) -> Result<Value> {
         let (scope, _) = self.storage.blueprint_scope::<Open>(tenant).await?;
-        let mut cursor = None;
-        let mut sheets = vec![];
-        loop {
-            let page = scope.list(INDEX, cursor.as_deref(), 100).await?;
-            for r in page.records {
-                sheets.push(json!({"id":r.receipt.source.record_id,"title":r.data["title"],"updated":r.updated_at}));
-            }
-            cursor = page.next_cursor;
-            if cursor.is_none() {
-                break;
-            }
-        }
+        let sheets = scope.blueprint_headers().await?;
         Ok(json!({"sheets":sheets}))
     }
     pub async fn open_sheet(&self, tenant: Uuid, id: Uuid) -> Result<Value> {
         let (scope, objects) = self.storage.blueprint_scope::<Open>(tenant).await?;
         let r = scope.get(INDEX, id).await?.ok_or(StorageError::NotFound)?;
-        let doc = read(
-            objects,
-            tenant,
-            r.data["snapshot"].as_str().ok_or(StorageError::Backend)?,
-        )
-        .await?;
-        Ok(json!({"id":id,"revision":r.receipt.revision,"document":doc}))
+        let mut doc = objects
+            .load(
+                tenant,
+                r.data["snapshot"].as_str().ok_or(StorageError::Backend)?,
+            )
+            .await?;
+        // Older clients strictly validate the document keys.
+        let resume = doc.resume.take();
+        Ok(json!({"id":id,"revision":r.receipt.revision,"document":doc,"resume":resume}))
     }
     pub async fn save_sheet(&self, tenant: Uuid, input: SaveSheet) -> Result<Value> {
         let (scope, objects) = self.storage.blueprint_scope::<Save>(tenant).await?;
@@ -356,27 +420,23 @@ impl ConnectionService {
             let previous = current.data["snapshot"]
                 .as_str()
                 .ok_or(StorageError::Backend)?;
-            if previous == hash {
+            if inline(previous).map_or(previous, |(h, _)| h) == hash {
                 return Ok(json!({"id":id,"revision":current.receipt.revision}));
             }
             if current.receipt.revision != revision {
                 return Err(StorageError::Conflict);
             }
-            let old = read(objects, tenant, previous).await?;
+            let old = objects.load(tenant, previous).await?;
             if !document.preserves(&old) {
                 return Err(StorageError::Conflict);
             }
         } else if revision != 0 {
             return Err(invalid());
         }
-        // Publish the pointer only after the immutable content is durable.
-        objects
-            .put(&path(tenant, &hash)?, bytes.into())
-            .await
-            .map_err(|_| StorageError::Backend)?;
+        let snapshot = objects.encode(tenant, hash, bytes).await?;
         let data = [
             ("title".into(), json!(document.drawing.title)),
-            ("snapshot".into(), json!(hash)),
+            ("snapshot".into(), json!(snapshot)),
         ]
         .into_iter()
         .collect();
@@ -450,6 +510,18 @@ mod tests {
             bytes.len()
         );
         assert!(bytes.len() < raw.len() / 2);
+        let encoded = Snapshots::Postgres
+            .encode(account, hash.clone(), bytes.clone())
+            .await
+            .unwrap();
+        let loaded = Snapshots::Postgres.load(account, &encoded).await.unwrap();
+        assert_eq!(serde_json::to_vec(&loaded).unwrap(), raw);
+        assert!(
+            Snapshots::Postgres
+                .load(account, &encoded.replace(&hash, "invalid"))
+                .await
+                .is_err()
+        );
         let key = path(account, &hash).unwrap();
         objects.put(&key, bytes.into()).await.unwrap();
         let result = read(&objects, account, &hash).await.unwrap();
@@ -468,25 +540,28 @@ mod tests {
         )
         .await
         .unwrap();
-        let objects: Arc<dyn ObjectStore> = match env::var("VOX_TEST_S3_ENDPOINT") {
+        match env::var("VOX_TEST_S3_ENDPOINT") {
             Ok(endpoint) => {
                 assert!(endpoint.starts_with("http://127.0.0.1:"));
-                Arc::new(
-                    object_store::aws::AmazonS3Builder::new()
-                        .with_bucket_name("vox-test")
-                        .with_access_key_id("S3RVER")
-                        .with_secret_access_key("S3RVER")
-                        .with_region("us-east-1")
-                        .with_allow_http(true)
-                        .with_endpoint(endpoint)
-                        .build()
-                        .unwrap(),
-                )
+                storage
+                    .enable_blueprints(Arc::new(
+                        object_store::aws::AmazonS3Builder::new()
+                            .with_bucket_name("vox-test")
+                            .with_access_key_id("S3RVER")
+                            .with_secret_access_key("S3RVER")
+                            .with_region("us-east-1")
+                            .with_allow_http(true)
+                            .with_endpoint(endpoint)
+                            .build()
+                            .unwrap(),
+                    ))
+                    .await
+                    .unwrap();
             }
-            Err(env::VarError::NotPresent) => Arc::new(object_store::memory::InMemory::new()),
+            Err(env::VarError::NotPresent) => storage.enable_database_blueprints().await.unwrap(),
             Err(e) => panic!("{e}"),
         };
-        storage.enable_blueprints(objects).await.unwrap();
+
         let service = ConnectionService::new(storage, &[3; 32], None, None).unwrap();
         let owner = Uuid::new_v4();
         let other = Uuid::new_v4();

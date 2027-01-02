@@ -1519,8 +1519,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .with_bucket_name(bucket)
             .build()?;
         storage.enable_blueprints(Arc::new(bucket)).await?;
+    } else if env::var("VOX_BLUEPRINT_STORAGE").as_deref() == Ok("postgres") {
+        storage.enable_database_blueprints().await?;
     } else {
-        eprintln!("Blueprint storage unavailable. Configure VOX_BLUEPRINT_BUCKET.");
+        eprintln!(
+            "Blueprint storage unavailable. Configure VOX_BLUEPRINT_STORAGE or VOX_BLUEPRINT_BUCKET."
+        );
     }
     vox_core::timeline::Timeline::initialize(&storage).await?;
     vox_core::finance::Finance::initialize(&storage).await?;

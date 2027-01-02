@@ -28,7 +28,7 @@ pub use policy::Grant;
 use policy::{Operation, TopologyEdge};
 
 pub struct StorageHost {
-    blueprint_objects: Option<std::sync::Arc<dyn object_store::ObjectStore>>,
+    blueprint_objects: Option<connections::blueprints::Snapshots>,
     pub(crate) admin: DatabaseConnection,
     runtime: DatabaseConnection,
     pub(crate) activity: activity::ActivityBus,
