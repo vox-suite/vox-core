@@ -153,7 +153,8 @@ async fn framed(
                 confirmed = Some((turn, value));
             } else {
                 count += 1;
-                if count > 2 || i > 64 * 1024 {
+                // Bridge reserves revision three for a late correction.
+                if count > 3 || i > 64 * 1024 {
                     return Err(invalid());
                 }
                 drop(draft.take());
@@ -440,6 +441,45 @@ mod tests {
         assert!(second.await.is_ok());
         assert_eq!(frames.recv().await.unwrap()["delta"], "private");
         assert!(frames.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_late_correction_can_only_commit_the_last_revision() {
+        let (id, owner, headers) = context();
+        for n in [3, 4] {
+            let mut data = String::new();
+            for rev in 1..=n {
+                data.push_str(&format!(
+                    "{}\n",
+                    json!({"draft":turn(&format!("Count to {rev}"))})
+                ));
+            }
+            data.push_str(&format!("{}\n", json!({"final":turn("Count to 3.")})));
+            let mut gates = vec![];
+            let result = framed(
+                axum::body::Body::from(data),
+                id,
+                owner,
+                &headers,
+                |_, wait| {
+                    gates.push(wait);
+                    let (tx, rx) = mpsc::channel(1);
+                    tx.try_send(json!({"delta":"private"})).unwrap();
+                    rx
+                },
+            )
+            .await;
+            assert_eq!(gates.len(), 3);
+            if n == 3 {
+                assert!(matches!(result, Ok((_, 3, Some(_)))));
+                gates.pop().unwrap().await.unwrap();
+            } else {
+                assert!(result.is_err());
+            }
+            for gate in gates {
+                assert!(gate.await.is_err());
+            }
+        }
     }
 
     #[tokio::test]

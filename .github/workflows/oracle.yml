@@ -31,7 +31,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: vox-suite/vox-bridge
-          ref: a1346e076a696547101b35557b4f95e2204f1b0f
+          ref: 17edfbd140d9a175c34f920e57b00cc2f3d1f0a6
           path: bridge
           persist-credentials: false
       - uses: actions/checkout@v6

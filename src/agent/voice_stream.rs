@@ -269,17 +269,24 @@ impl Decoder {
     }
 }
 
-// Only send a bounded sentence, never a tool frame or a guessed word.
+// Send a bounded sentence or substantial spoken clause, never a tool frame.
 // A draft preview is private. Commit and the authoritative deltas follow
 // independently and are checked again at the synthesizer.
 fn opening(text: &str) -> Option<&str> {
     let text = text.trim_start();
     for (i, c) in text.char_indices().take_while(|(i, _)| *i < 640) {
-        if !matches!(c, '.' | '!' | '?') {
-            continue;
+        let (head, tail) = text.split_at(i + c.len_utf8());
+        // A separator within a number or a timestamp is not a pause.
+        // Require actual whitespace for clauses, even at a delta boundary.
+        if matches!(c, ',' | ';' | ':')
+            && tail.starts_with(char::is_whitespace)
+            && head.split_whitespace().nth(4).is_some()
+            && head.len() >= 24
+        {
+            return Some(head);
         }
-        let (head, tail) = text.split_at(i + 1);
-        if (tail.is_empty() || tail.starts_with(char::is_whitespace))
+        if matches!(c, '.' | '!' | '?')
+            && (tail.is_empty() || tail.starts_with(char::is_whitespace))
             && head.chars().count() >= 4
             && !head.ends_with("...")
         {
@@ -499,6 +506,14 @@ mod recovery {
     #[test]
     fn opening_and_recovery_are_bounded_and_exact() {
         assert_eq!(opening("The number is 3.14"), None);
+        assert_eq!(
+            opening("Once the air has cooled, it falls"),
+            Some("Once the air has cooled,")
+        );
+        assert_eq!(opening("Once the air has cooled,"), None);
+        assert_eq!(opening("The wheel can spin at 2,000 rpm"), None);
+        assert_eq!(opening("The clock will strike at 12:30"), None);
+        assert_eq!(opening("First, listen"), None);
         assert_eq!(
             opening("First sentence. Another one."),
             Some("First sentence.")
