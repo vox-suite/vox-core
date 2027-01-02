@@ -46,6 +46,11 @@ pub struct Context {
     steps: Vec<Step>,
     links: Vec<Link>,
 }
+impl Context {
+    pub fn workspace_title(&self) -> &str {
+        &self.title
+    }
+}
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Step {

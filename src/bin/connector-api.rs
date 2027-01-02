@@ -404,6 +404,8 @@ struct ChatInput {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct VoiceTurn {
+    #[serde(default)]
+    workspace_v1: bool,
     blueprint: Option<vox_core::agent::blueprint::Context>,
     desktop_session: Option<Uuid>,
     #[serde(default)]
@@ -516,6 +518,22 @@ async fn voice_reply(
             .map(|tenant| (state.service.as_ref(), tenant)),
         None => None,
     };
+    if turn.workspace_v1 && scope.is_some() {
+        let reply = agent
+            .voice_action(
+                &turn.identity,
+                &turn.history,
+                &turn.transcript,
+                scope,
+                true,
+                turn.blueprint.as_ref().map(|c| c.workspace_title()),
+            )
+            .await
+            .map_err(agent_error)?;
+        if !reply.is_null() {
+            return Ok(Json(reply));
+        }
+    }
     if let Some(context) = turn.blueprint {
         if scope.is_none() {
             return Err(ApiError(StatusCode::FORBIDDEN, "desktop_session_required"));

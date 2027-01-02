@@ -362,7 +362,7 @@ impl<'a> Tasks<'a> {
         meeting: Option<Uuid>,
         estimated: bool,
         plan: Option<&Checklist>,
-    ) -> Result<()> {
+    ) -> Result<Option<Uuid>> {
         let title = title.trim();
         if title.is_empty() || title.chars().count() > 500 || title.chars().any(char::is_control) {
             return Err(StorageError::Invalid("invalid task title".into()));
@@ -392,10 +392,9 @@ impl<'a> Tasks<'a> {
             .await;
         // Replaying a capture must never replace a user's later decision.
         if meeting.is_some() && matches!(saved, Err(StorageError::StaleSync)) {
-            return Ok(());
+            return Ok(None);
         }
-        saved?;
-        Ok(())
+        Ok(Some(saved?.receipt.source.record_id))
     }
     pub async fn create(&self, tenant: Uuid, c: Create) -> Result<()> {
         self.put(
@@ -410,6 +409,7 @@ impl<'a> Tasks<'a> {
             None,
         )
         .await
+        .map(|_| ())
     }
     pub(crate) async fn suggest(
         &self,
@@ -419,7 +419,7 @@ impl<'a> Tasks<'a> {
         request: &str,
         due: Option<DateTime<Utc>>,
         source: SuggestionSource,
-    ) -> Result<()> {
+    ) -> Result<Option<Uuid>> {
         let date = due.unwrap_or_else(|| Utc::now() + Duration::days(7));
         if date <= Utc::now() {
             return Err(StorageError::Invalid(

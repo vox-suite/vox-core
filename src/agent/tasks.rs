@@ -44,6 +44,7 @@ pub(super) async fn run(
     question: &str,
     call: &ToolCall,
     source: crate::tasks::SuggestionSource,
+    focus: &mut Option<Uuid>,
 ) -> Result<String, AgentError> {
     if call.kind != "function" || call.id.is_empty() {
         return Err(AgentError::Upstream);
@@ -53,7 +54,7 @@ pub(super) async fn run(
     let title = input.title.as_deref().unwrap_or("").trim();
     let tasks = service.tasks();
     if input.operation == "suggest" && !title.is_empty() {
-        tasks
+        *focus = tasks
             .suggest(
                 tenant,
                 title,
@@ -121,6 +122,7 @@ pub(super) async fn run(
                 .change(tenant, task.id, "confirmed")
                 .await
                 .map_err(|_| AgentError::Upstream)?;
+            *focus = Some(task.id);
             Ok(format!("Confirmed “{}”.", task.title))
         }
         _ => Ok("To confirm a suggestion, say “Confirm” followed by its task title.".into()),

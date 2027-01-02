@@ -2,6 +2,7 @@ pub mod blueprint;
 mod discovery;
 pub mod recap;
 mod tasks;
+mod workspace;
 use crate::connections::agent_identity::AgentIdentity;
 use std::{env, sync::Arc, time::Duration};
 
@@ -213,6 +214,22 @@ impl Agent {
         transcript: &str,
         scope: Option<(&ConnectionService, Uuid)>,
     ) -> Result<String, AgentError> {
+        self.voice_action(identity, history, transcript, scope, false, None)
+            .await?["reply"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or(AgentError::Upstream)
+    }
+    pub async fn voice_action(
+        &self,
+        identity: &AgentIdentity,
+        history: &[VoiceExchange],
+        transcript: &str,
+        scope: Option<(&ConnectionService, Uuid)>,
+        ui: bool,
+        active: Option<&str>,
+    ) -> Result<Value, AgentError> {
+        let drawing = scope.is_some_and(|(s, _)| s.blueprints_enabled());
         authorize_dispatch(&Rule::agent_dispatch())?;
         let valid = |text: &str| !text.trim().is_empty() && text.len() <= MAX_MESSAGE_BYTES;
         if !identity.valid()
@@ -242,6 +259,17 @@ impl Agent {
             ));
             tools.push(discovery::schema());
             tools.push(tasks::schema());
+            if ui {
+                messages[0]["content"] = json!(format!(
+                    "{} Today is {} UTC. Speak briefly. Use the best available workspace for this visual learner. Only manage tasks when asked.",
+                    identity.instruction(),
+                    Utc::now().date_naive()
+                ));
+                if let Some(title) = active {
+                    messages.insert(messages.len()-1,json!({"role":"user","content":json!({"visible_sheet_title":title.chars().take(120).collect::<String>()}).to_string()}));
+                }
+                tools.push(workspace::schema(active, drawing));
+            }
         }
         let result = self.complete(&messages, &tools, 1024, false).await?;
         let [choice] = result.choices.as_slice() else {
@@ -251,23 +279,40 @@ impl Agent {
             && choice.finish_reason == "tool_calls"
             && let [call] = choice.message.tool_calls.as_slice()
         {
+            if ui
+                && call.kind == "function"
+                && !call.id.is_empty()
+                && call.function.name == workspace::NAME
+            {
+                return workspace::resolve(&call.function.arguments, active, drawing);
+            }
             if call.function.name == tasks::NAME {
-                return tasks::run(
+                let mut focus = None;
+                let reply = tasks::run(
                     service,
                     tenant,
                     transcript,
                     call,
                     crate::tasks::SuggestionSource::Voice,
+                    &mut focus,
                 )
-                .await;
+                .await?;
+                return Ok(if ui {
+                    json!({"reply":reply,"workspace":{"page":"tasks","task":focus}})
+                } else {
+                    json!({"reply":reply})
+                });
             }
             return self
                 .discover(service, tenant, transcript, call, "UTC", true)
                 .await
-                .map(|(reply, _)| reply);
+                .map(|(reply, _)| json!({"reply":reply}));
         }
         if choice.finish_reason != "stop" || !choice.message.tool_calls.is_empty() {
             return Err(AgentError::Upstream);
+        }
+        if active.is_some() {
+            return Ok(Value::Null);
         }
         choice
             .message
@@ -275,7 +320,7 @@ impl Agent {
             .as_deref()
             .map(str::trim)
             .filter(|s| valid(s))
-            .map(str::to_owned)
+            .map(|reply| json!({"reply":reply}))
             .ok_or(AgentError::Upstream)
     }
 
@@ -692,6 +737,7 @@ Debrief schema:
                     message,
                     call,
                     crate::tasks::SuggestionSource::Chat,
+                    &mut None,
                 )
                 .await;
             }
