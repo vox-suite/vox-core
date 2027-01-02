@@ -258,6 +258,40 @@ impl Agent {
             return Err(AgentError::InvalidMessage);
         }
         let _permit = self.turns.try_acquire().map_err(|_| AgentError::Busy)?;
+        // Revalidate early lookups after inference, including direct lessons.
+        let verify_session = async || -> Result<(), AgentError> {
+            if let (Some((service, tenant)), Some((tx, Some(id)))) = (scope, stream) {
+                let owner = voice_stream::while_connected(tx, async {
+                    service
+                        .active_desktop_owner(id)
+                        .await
+                        .map_err(|_| AgentError::Denied)
+                })
+                .await?;
+                if owner != Some(tenant) {
+                    return Err(AgentError::Denied);
+                }
+            }
+            if deltas.is_some_and(|tx| tx.is_closed()) {
+                return Err(AgentError::Upstream);
+            }
+            Ok(())
+        };
+        let audio_only = ui && drawing && workspace::audio_only(transcript);
+        let drawing = drawing && !audio_only;
+        if ui
+            && drawing
+            && active.is_none()
+            && let Some(subject) = workspace::lesson_subject(transcript)
+        {
+            let plan = workspace::plan_lesson(self, transcript, &subject);
+            let command = match deltas {
+                Some(tx) => voice_stream::while_connected(tx, plan).await?,
+                None => plan.await?,
+            };
+            verify_session().await?;
+            return Ok(command);
+        }
         let mut messages = vec![
             json!({"role":"system","content":format!("{} {VOICE_PERSONALITY}", identity.instruction())}),
         ];
@@ -289,7 +323,7 @@ impl Agent {
         }
         let result = if let Some(tx) = deltas {
             messages[0]["content"] = json!(format!(
-                "{} Start with a short, direct spoken sentence. Default to two sentences unless asked for detail. No markdown.",
+                "{} Choose tools before speech. For direct answers use two short spoken sentences unless asked for detail. No markdown.",
                 messages[0]["content"].as_str().unwrap_or_default()
             ));
             voice_stream::while_connected(
@@ -307,23 +341,7 @@ impl Agent {
             && choice.finish_reason == "tool_calls"
             && let [call] = choice.message.tool_calls.as_slice()
         {
-            // An early voice request checked the session while STT was in
-            // progress. Recheck ownership before any read, write or navigation.
-            if let Some((tx, Some(id))) = stream {
-                let active = voice_stream::while_connected(tx, async {
-                    service
-                        .active_desktop_owner(id)
-                        .await
-                        .map_err(|_| AgentError::Denied)
-                })
-                .await?;
-                if active != Some(tenant) {
-                    return Err(AgentError::Denied);
-                }
-            }
-            if deltas.is_some_and(|tx| tx.is_closed()) {
-                return Err(AgentError::Upstream);
-            }
+            verify_session().await?;
             if ui
                 && call.kind == "function"
                 && !call.id.is_empty()
@@ -356,7 +374,7 @@ impl Agent {
         if choice.finish_reason != "stop" || !choice.message.tool_calls.is_empty() {
             return Err(AgentError::Upstream);
         }
-        if active.is_some() {
+        if active.is_some() && !audio_only {
             return Ok(Value::Null);
         }
         choice
@@ -1257,6 +1275,51 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let agent = Agent::new("test-model".into(), "test-key".into(), url).unwrap();
         (agent, model, server)
+    }
+
+    #[tokio::test]
+    async fn teaching_reserves_the_canvas_even_if_the_model_returns_prose() {
+        let transcript =
+            "Teach me integration. Walk me through one definite integral, step by step.";
+        let subject = workspace::lesson_subject(transcript).unwrap();
+        let response =
+            |text: &str| json!({"choices":[{"finish_reason":"stop","message":{"content":text}}]});
+        let (agent, model, server) = mock_model([
+            response("Let's begin by considering the area under a curve."),
+            response(r#"{"subject":"Integration","aliases":["Integrals"],"page":"tasks"}"#),
+        ])
+        .await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        for n in 0..2 {
+            let command = voice_stream::while_connected(
+                &tx,
+                workspace::plan_lesson(&agent, transcript, &subject),
+            )
+            .await
+            .unwrap();
+            assert_eq!(command["reply"], "");
+            assert_eq!(command["workspace"]["page"], "blueprint");
+            assert_eq!(command["workspace"]["mode"], "auto");
+            assert_eq!(
+                command["workspace"]["subject"]
+                    .as_str()
+                    .unwrap()
+                    .to_lowercase(),
+                "integration"
+            );
+            if n == 1 {
+                assert_eq!(command["workspace"]["aliases"], json!(["Integrals"]));
+            }
+            assert!(rx.try_recv().is_err());
+        }
+        let requests = &model.lock().unwrap().requests;
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.get("stream").is_none() && r.get("tools").is_none())
+        );
+        server.abort();
     }
 
     #[tokio::test]
