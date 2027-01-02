@@ -40,6 +40,8 @@ mod meeting_mcp;
 mod meeting_transcription;
 #[path = "connector-api/read_session.rs"]
 mod read_session;
+#[path = "connector-api/read_voice.rs"]
+mod read_voice;
 #[path = "connector-api/task_list.rs"]
 mod task_list;
 use axum::{Extension, http::HeaderMap};
@@ -503,28 +505,21 @@ async fn redeem_desktop_voice(
 async fn voice_reply(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
-    Json(turn): Json<VoiceTurn>,
+    request: axum::extract::Request,
 ) -> Result<Response, ApiError> {
     require_bridge(&headers)?;
     let agent = state.agent.as_ref().ok_or(ApiError(
         StatusCode::SERVICE_UNAVAILABLE,
         "agent_unavailable",
     ))?;
-    let lookup_started = std::time::Instant::now();
-    let scope = match turn.desktop_session {
-        Some(id) => state
-            .service
-            .active_desktop_owner(id)
-            .await?
-            .map(|tenant| (state.service.as_ref(), tenant)),
-        None => None,
-    };
+    let (turn, owner, lookup_ms, early) =
+        read_voice::receive(&state, &headers, request).await?;
+    let scope = owner.map(|tenant| (state.service.as_ref(), tenant));
     // Keep the legacy JSON contract for phone, drawings, and older Bridges.
     if turn.blueprint.is_none()
         && headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()) == Some("application/x-ndjson")
         && let Some((_, tenant)) = scope
     {
-        let lookup_ms = lookup_started.elapsed().as_millis();
         let (tx, rx) = tokio::sync::mpsc::channel::<serde_json::Value>(16);
         let agent = agent.clone();
         let service = state.service.clone();
@@ -537,7 +532,7 @@ async fn voice_reply(
                     Some((&service, tenant)),
                     turn.workspace_v1,
                     None,
-                    Some(&tx),
+                    Some((&tx, early)),
                 )
                 .await;
             if let Ok(result) = result {
@@ -552,6 +547,7 @@ async fn voice_reply(
             [
                 ("content-type", "application/x-ndjson".to_owned()),
                 ("x-vox-owner-ms", lookup_ms.to_string()),
+                ("x-vox-prepared", early.is_some().to_string()),
             ],
             axum::body::Body::from_stream(frames),
         )

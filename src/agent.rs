@@ -242,8 +242,9 @@ impl Agent {
         scope: Option<(&ConnectionService, Uuid)>,
         ui: bool,
         active: Option<&str>,
-        deltas: Option<&tokio::sync::mpsc::Sender<Value>>,
+        stream: Option<(&tokio::sync::mpsc::Sender<Value>, Option<Uuid>)>,
     ) -> Result<Value, AgentError> {
+        let deltas = stream.map(|(tx, _)| tx);
         let drawing = scope.is_some_and(|(s, _)| s.blueprints_enabled());
         authorize_dispatch(&Rule::agent_dispatch())?;
         let valid = |text: &str| !text.trim().is_empty() && text.len() <= MAX_MESSAGE_BYTES;
@@ -306,6 +307,20 @@ impl Agent {
             && choice.finish_reason == "tool_calls"
             && let [call] = choice.message.tool_calls.as_slice()
         {
+            // An early voice request checked the session while STT was in
+            // progress. Recheck ownership before any read, write or navigation.
+            if let Some((tx, Some(id))) = stream {
+                let active = voice_stream::while_connected(tx, async {
+                    service
+                        .active_desktop_owner(id)
+                        .await
+                        .map_err(|_| AgentError::Denied)
+                })
+                .await?;
+                if active != Some(tenant) {
+                    return Err(AgentError::Denied);
+                }
+            }
             if deltas.is_some_and(|tx| tx.is_closed()) {
                 return Err(AgentError::Upstream);
             }
